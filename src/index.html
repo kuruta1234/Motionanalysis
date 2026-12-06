@@ -1,0 +1,177 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self' app:; script-src 'self' app: 'wasm-unsafe-eval' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob: data:; worker-src 'self' blob:; connect-src 'self' app: blob: data:" />
+  <title>リハ動作解析</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <svg viewBox="0 0 32 32" width="26" height="26" aria-hidden="true"><circle cx="16" cy="6" r="3.2" fill="currentColor"/><path d="M16 10v9m0 0-5 9m5-9 5 9M9 14l7-2 7 2" stroke="currentColor" stroke-width="2.6" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      <div><b>リハ動作解析</b><small>AI 3D骨格推定 ・ 関節角度 ・ 動作比較 ・ 問題点と訓練プログラム</small></div>
+    </div>
+    <div class="actions">
+      <button id="btnNew" class="ghost">新規</button>
+      <button id="btnOpen" class="ghost">解析データを開く</button>
+      <button id="btnSave" class="ghost" disabled>解析データを保存</button>
+      <button id="btnCsv" class="ghost" disabled>CSV出力</button>
+      <button id="btnPdf" class="primary" disabled>レポートPDF</button>
+    </div>
+  </header>
+
+  <main class="layout">
+    <aside class="side">
+      <section class="card">
+        <h3>1. 対象者情報</h3>
+        <div class="grid2">
+          <label>氏名/ID<input id="pName" placeholder="例: A-001" /></label>
+          <label>評価日<input id="pDate" type="date" /></label>
+          <label>年齢<input id="pAge" type="number" min="0" max="120" placeholder="歳" /></label>
+          <label>性別<select id="pSex"><option value="">—</option><option>男性</option><option>女性</option><option>その他</option></select></label>
+          <label>身長 (cm)<input id="pHeight" type="number" min="50" max="230" placeholder="速度推定に使用" /></label>
+          <label>患側<select id="pAffected"><option value="">なし/両側</option><option value="L">左</option><option value="R">右</option></select></label>
+        </div>
+        <label>診断名・主訴<input id="pDx" placeholder="例: 左変形性膝関節症、歩行時痛" /></label>
+        <label>担当者<input id="pTherapist" placeholder="担当療法士" /></label>
+      </section>
+
+      <section class="card">
+        <h3>2. 解析課題</h3>
+        <select id="mode">
+          <option value="gait_auto">歩行（撮影方向を自動判定）</option>
+          <option value="gait_sagittal">歩行（側方から撮影）</option>
+          <option value="gait_frontal">歩行（正面/後方から撮影）</option>
+          <option value="sts">起立・着座（側方から撮影）</option>
+          <option value="balance">片脚立位（正面から撮影）</option>
+          <option value="squat">スクワット（正面から撮影）</option>
+          <option value="upper">上肢挙上（正面/側方から撮影）</option>
+        </select>
+        <p id="modeHint" class="hint"></p>
+      </section>
+
+      <section class="card" data-clip="A">
+        <h3>3. 動画A（評価対象）</h3>
+        <div class="drop" data-drop="A">
+          <input type="file" accept="video/*" hidden />
+          <p><b>動画をドラッグ＆ドロップ</b><br />またはクリックして選択（MP4 / MOV など）</p>
+          <p class="muted fname"></p>
+        </div>
+        <div class="grid2">
+          <label>解析開始 (秒)<span class="inline"><input class="tStart" type="number" step="0.1" min="0" value="0" /><button class="mini setStart" title="現在の再生位置">現在</button></span></label>
+          <label>解析終了 (秒)<span class="inline"><input class="tEnd" type="number" step="0.1" min="0" /><button class="mini setEnd" title="現在の再生位置">現在</button></span></label>
+        </div>
+        <button class="primary wide analyze" disabled>解析開始</button>
+        <div class="progress hidden"><div class="bar"></div><span class="ptext"></span></div>
+      </section>
+
+      <section class="card" data-clip="B">
+        <h3>4. 動画B（比較・任意）</h3>
+        <p class="muted small" style="margin:0 0 4px">前回評価・介入前後・健側/お手本などと比較できます。</p>
+        <div class="drop" data-drop="B">
+          <input type="file" accept="video/*" hidden />
+          <p><b>比較する動画を選択</b></p>
+          <p class="muted fname"></p>
+        </div>
+        <div class="grid2">
+          <label>解析開始 (秒)<span class="inline"><input class="tStart" type="number" step="0.1" min="0" value="0" /><button class="mini setStart">現在</button></span></label>
+          <label>解析終了 (秒)<span class="inline"><input class="tEnd" type="number" step="0.1" min="0" /><button class="mini setEnd">現在</button></span></label>
+        </div>
+        <label>比較ラベル<input id="labelB" value="比較（前回）" /></label>
+        <button class="primary wide analyze" disabled>比較動画を解析</button>
+        <div class="progress hidden"><div class="bar"></div><span class="ptext"></span></div>
+        <button id="btnClearB" class="ghost wide small-btn">比較を解除</button>
+      </section>
+
+      <section class="card tips">
+        <h3>撮影のポイント</h3>
+        <ul>
+          <li>カメラは固定（三脚推奨）し、腰の高さに設置</li>
+          <li>頭からつま先まで全身が常に画面内に入るように</li>
+          <li>背景はシンプルに、対象者以外が映らないように</li>
+          <li>体の線が分かる服装、明るい環境で撮影</li>
+        </ul>
+        <p class="muted small">解析は全てこの Mac 内で行われ、動画が外部に送信されることはありません。</p>
+      </section>
+    </aside>
+
+    <section class="main">
+      <div class="viewer card">
+        <div class="vrow" id="vrow">
+          <div class="vpanel" id="panelA">
+            <div class="vtitle"><span class="dot a"></span>動画A（評価対象）</div>
+            <div class="stage empty"><video playsinline muted preload="auto"></video><canvas class="overlay"></canvas><div class="placeholder">左のパネルから動画を読み込んでください</div></div>
+          </div>
+          <div class="vpanel hidden" id="panelB">
+            <div class="vtitle"><span class="dot b"></span><span id="titleB">動画B（比較）</span></div>
+            <div class="stage empty"><video playsinline muted preload="auto"></video><canvas class="overlay"></canvas><div class="placeholder">比較動画</div></div>
+          </div>
+          <div class="vpanel p3d">
+            <div class="vtitle">3D骨格
+              <span class="seg">
+                <button data-view="front" class="mini">正面</button><button data-view="side" class="mini">側面</button><button data-view="top" class="mini">上面</button><button data-view="iso" class="mini">斜め</button>
+              </span>
+            </div>
+            <div class="stage3d"><canvas id="c3d"></canvas><div id="live" class="live"></div></div>
+          </div>
+        </div>
+        <div class="controls">
+          <button id="btnPlay" class="mini" disabled>▶ 再生</button>
+          <button id="btnStepB" class="mini" disabled title="1フレーム戻る">◀︎|</button>
+          <button id="btnStepF" class="mini" disabled title="1フレーム進む">|▶︎</button>
+          <input id="seek" type="range" min="0" max="1000" value="0" step="1" disabled />
+          <span id="timeLabel" class="mono">0.00 / 0.00 s</span>
+          <select id="rate" title="再生速度"><option value="0.1">0.1×</option><option value="0.25">0.25×</option><option value="0.5">0.5×</option><option value="1" selected>1×</option></select>
+        </div>
+        <div class="controls tools">
+          <label class="chk"><input id="showSkel" type="checkbox" checked />骨格</label>
+          <label class="chk"><input id="showAngles" type="checkbox" />角度表示</label>
+          <span class="sep"></span>
+          <span class="lbl">軌跡</span>
+          <select id="trail">
+            <option value="">なし</option>
+            <option value="pelvis">骨盤中心</option>
+            <option value="0">頭部（鼻）</option>
+            <option value="shoulders">肩中心</option>
+            <option value="15">左手関節</option><option value="16">右手関節</option>
+            <option value="25">左膝</option><option value="26">右膝</option>
+            <option value="27">左足関節</option><option value="28">右足関節</option>
+            <option value="31">左つま先</option><option value="32">右つま先</option>
+          </select>
+          <span class="sep"></span>
+          <span class="lbl">計測</span>
+          <span class="seg" id="toolSeg">
+            <button data-tool="angle" class="mini" title="3点をクリック（2点目が頂点）">角度</button>
+            <button data-tool="vertical" class="mini" title="2点をクリック：鉛直に対する傾き">鉛直角</button>
+            <button data-tool="horizontal" class="mini" title="2点をクリック：水平に対する傾き">水平角</button>
+            <button data-tool="dist" class="mini" title="2点をクリック：距離（身長入力時は cm 換算）">距離</button>
+          </span>
+          <button id="btnClearDraw" class="mini">計測を消去</button>
+        </div>
+      </div>
+
+      <div class="results card">
+        <nav class="tabs">
+          <button data-tab="summary" class="active">サマリー</button>
+          <button data-tab="problems">問題点</button>
+          <button data-tab="program">改善策・訓練プログラム</button>
+          <button data-tab="charts">関節角度グラフ</button>
+          <button data-tab="metrics">計測値</button>
+          <button data-tab="compare" id="tabCompare" class="hidden">比較</button>
+        </nav>
+        <div id="tab-summary" class="tab active"><div class="empty-msg">動画を読み込み「解析開始」を押すと、AI が骨格を推定し結果が表示されます。</div></div>
+        <div id="tab-problems" class="tab"></div>
+        <div id="tab-program" class="tab"></div>
+        <div id="tab-charts" class="tab"></div>
+        <div id="tab-metrics" class="tab"></div>
+        <div id="tab-compare" class="tab"></div>
+      </div>
+    </section>
+  </main>
+
+  <div id="report" class="report"></div>
+  <div id="toast" class="toast"></div>
+  <script type="module" src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,80 @@
+{
+  "name": "rehab-motion-analysis",
+  "version": "1.0.0",
+  "description": "リハビリ専門職向け：動画からAIで3D骨格推定・関節角度計測・動作比較を行い、問題点・改善策・訓練プログラムを提案するデスクトップアプリ",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "dist:mac": "electron-builder --mac --universal",
+    "dist:mac:arm64": "electron-builder --mac --arm64",
+    "dist:mac:x64": "electron-builder --mac --x64"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/kuruta1234/Motionanalysis.git"
+  },
+  "author": "kuruta1234",
+  "license": "UNLICENSED",
+  "dependencies": {
+    "@mediapipe/tasks-vision": "^1.3.0"
+  },
+  "devDependencies": {
+    "electron": "^39.8.10",
+    "electron-builder": "^26.18.0"
+  },
+  "productName": "リハ動作解析",
+  "private": true,
+  "build": {
+    "appId": "com.kuruta1234.rehabmotion",
+    "productName": "リハ動作解析",
+    "artifactName": "RehabMotion-${version}-${arch}.${ext}",
+    "directories": {
+      "output": "dist",
+      "buildResources": "build"
+    },
+    "files": [
+      "main.js",
+      "preload.js",
+      "src/**/*",
+      "assets/**/*",
+      "node_modules/@mediapipe/tasks-vision/vision_bundle.mjs",
+      "node_modules/@mediapipe/tasks-vision/wasm/vision_wasm_internal.*",
+      "node_modules/@mediapipe/tasks-vision/package.json",
+      "package.json"
+    ],
+    "asar": true,
+    "mac": {
+      "category": "public.app-category.medical",
+      "target": [
+        {
+          "target": "dmg"
+        }
+      ],
+      "icon": "build/icon.png",
+      "identity": "-",
+      "hardenedRuntime": false,
+      "gatekeeperAssess": false,
+      "darkModeSupport": true,
+      "x64ArchFiles": "**/*.wasm"
+    },
+    "dmg": {
+      "title": "リハ動作解析 ${version}",
+      "contents": [
+        {
+          "x": 150,
+          "y": 190
+        },
+        {
+          "x": 420,
+          "y": 190,
+          "type": "link",
+          "path": "/Applications"
+        }
+      ],
+      "window": {
+        "width": 570,
+        "height": 380
+      }
+    }
+  }
+}

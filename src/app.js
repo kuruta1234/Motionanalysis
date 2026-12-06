@@ -1,0 +1,762 @@
+// アプリ本体（UI・再生・解析フロー・結果表示・レポート）
+import { initPose, detect, drawSkeleton, beginSequence } from './pose.js';
+import { analyze, MODES } from './metrics.js';
+import { buildPlan } from './knowledge.js';
+import { drawChart, legendHtml } from './charts.js';
+import { computeAngles3D, summarizeAngles, ANGLE_DEFS } from './angles3d.js';
+import { Viewer3D } from './viewer3d.js';
+import { fmt, jointAngle, mid } from './signal.js';
+
+const $ = (s, r = document) => r.querySelector(s);
+const $$ = (s, r = document) => [...r.querySelectorAll(s)];
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const COLOR_A = '#14b8a6', COLOR_B = '#f59e0b';
+const MODE_LABEL = { ...Object.fromEntries(Object.entries(MODES).map(([k, v]) => [k, v.label])), gait_auto: '歩行（自動判定）' };
+
+function toast(msg, ms = 2600) {
+  const t = $('#toast'); t.textContent = msg; t.classList.add('show');
+  clearTimeout(toast._h); toast._h = setTimeout(() => t.classList.remove('show'), ms);
+}
+
+// ───────────────────────────────────────────── クリップ（動画 + 解析結果）
+class Clip {
+  constructor(id) {
+    this.id = id;
+    this.panel = $('#panel' + id);
+    this.stage = $('.stage', this.panel);
+    this.video = $('video', this.panel);
+    this.canvas = $('canvas.overlay', this.panel);
+    this.side = $(`.card[data-clip="${id}"]`);
+    this.reset();
+    this.drawings = [];
+    this.pending = [];
+    new ResizeObserver(() => this.layout()).observe(this.stage);
+    this.video.addEventListener('loadedmetadata', () => { this.layout(); this.render(); });
+    this.canvas.addEventListener('pointerdown', (e) => onCanvasClick(this, e));
+  }
+  reset() {
+    this.file = null; this.name = ''; this.url && URL.revokeObjectURL(this.url); this.url = null;
+    this.frames = null; this.fps = 0; this.W = 0; this.H = 0; this.start = 0; this.end = 0;
+    this.result = null; this.angles = null; this.plan = null; this.snapshots = {}; this.mode = null;
+    this.virtualTime = 0; this.hasVideo = false;
+  }
+  get loaded() { return this.hasVideo || !!this.frames; }
+  get duration() { return this.hasVideo ? this.video.duration || 0 : (this.frames ? this.frames[this.frames.length - 1].t + 1 / this.fps : 0); }
+  get time() { return this.hasVideo ? this.video.currentTime : this.virtualTime; }
+  set time(v) { if (this.hasVideo) this.video.currentTime = v; else this.virtualTime = v; this.render(); }
+  get srcW() { return this.hasVideo ? this.video.videoWidth : this.W; }
+  get srcH() { return this.hasVideo ? this.video.videoHeight : this.H; }
+
+  async loadFile(file) {
+    this.reset();
+    this.file = file; this.name = file.name;
+    this.url = URL.createObjectURL(file);
+    this.video.src = this.url;
+    await new Promise((res, rej) => { this.video.onloadedmetadata = res; this.video.onerror = () => rej(new Error('この動画形式は再生できません')); });
+    this.hasVideo = true;
+    this.stage.classList.remove('empty');
+    $('.fname', this.side).textContent = `${file.name}（${this.video.videoWidth}×${this.video.videoHeight}, ${this.video.duration.toFixed(1)} 秒）`;
+    $('.tStart', this.side).value = 0;
+    $('.tEnd', this.side).value = this.video.duration.toFixed(1);
+    $('.analyze', this.side).disabled = false;
+    this.layout(); this.render();
+  }
+
+  layout() {
+    const sw = this.stage.clientWidth, sh = this.stage.clientHeight;
+    const vw = this.srcW, vh = this.srcH;
+    if (!vw || !vh || !sw || !sh) return;
+    const s = Math.min(sw / vw, sh / vh);
+    const w = Math.round(vw * s), h = Math.round(vh * s);
+    const left = Math.round((sw - w) / 2), top = Math.round((sh - h) / 2);
+    for (const el of [this.video, this.canvas]) Object.assign(el.style, { width: w + 'px', height: h + 'px', left: left + 'px', top: top + 'px' });
+    const dpr = window.devicePixelRatio || 1;
+    this.canvas.width = w * dpr; this.canvas.height = h * dpr;
+    this.dispW = w; this.dispH = h;
+    this.render();
+  }
+
+  frameIndexAt(time) {
+    const f = this.frames; if (!f || !f.length) return -1;
+    if (time < f[0].t - 1 / this.fps || time > f[f.length - 1].t + 1 / this.fps) return -1;
+    let lo = 0, hi = f.length - 1;
+    while (lo < hi) { const m = (lo + hi) >> 1; if (f[m].t < time) lo = m + 1; else hi = m; }
+    if (lo > 0 && Math.abs(f[lo - 1].t - time) < Math.abs(f[lo].t - time)) lo--;
+    return lo;
+  }
+
+  render(liveLm = null) {
+    const ctx = this.canvas.getContext('2d'); if (!this.dispW) return;
+    const dpr = window.devicePixelRatio || 1;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, this.dispW, this.dispH);
+    const w = this.dispW, h = this.dispH;
+    const idx = this.frameIndexAt(this.time);
+    const lm = liveLm || (idx >= 0 ? this.frames[idx].lm : null);
+    // 軌跡
+    const trail = $('#trail').value;
+    if (trail && this.frames) {
+      const pt = (f) => {
+        if (!f.lm) return null;
+        if (trail === 'pelvis') return mid(f.lm[23], f.lm[24]);
+        if (trail === 'shoulders') return mid(f.lm[11], f.lm[12]);
+        const p = f.lm[+trail]; return p && p.visibility >= 0.3 ? p : null;
+      };
+      ctx.lineWidth = 2; ctx.lineJoin = 'round';
+      const pts = this.frames.map(pt);
+      for (let pass = 0; pass < 2; pass++) {
+        ctx.strokeStyle = pass === 0 ? 'rgba(250,204,21,0.35)' : 'rgba(250,204,21,0.95)';
+        ctx.beginPath(); let pen = false;
+        const endI = pass === 0 ? pts.length - 1 : Math.max(0, idx);
+        for (let i = 0; i <= endI; i++) {
+          const p = pts[i]; if (!p) { pen = false; continue; }
+          if (!pen) { ctx.moveTo(p.x * w, p.y * h); pen = true; } else ctx.lineTo(p.x * w, p.y * h);
+        }
+        ctx.stroke();
+      }
+    }
+    if ($('#showSkel').checked && lm) {
+      drawSkeleton(ctx, lm, w, h, { scale: Math.max(0.6, Math.min(1.4, w / 700)) });
+      if ($('#showAngles').checked && idx >= 0 && this.angles) drawAngleLabels(ctx, lm, this.angles, idx, w, h);
+    }
+    drawMeasurements(ctx, this, w, h);
+  }
+
+  syncControls() {
+    $('.analyze', this.side).disabled = !this.hasVideo;
+  }
+}
+
+function drawAngleLabels(ctx, lm, angles, i, w, h) {
+  const items = [
+    [25, 'kneeFlex_L'], [26, 'kneeFlex_R'], [23, 'hipFlex_L'], [24, 'hipFlex_R'],
+    [13, 'elbowFlex_L'], [14, 'elbowFlex_R'], [11, 'shoulderFlex_L'], [12, 'shoulderFlex_R'], [27, 'ankleDF_L'], [28, 'ankleDF_R'],
+  ];
+  ctx.font = `600 ${Math.max(10, Math.round(w / 60))}px -apple-system, sans-serif`;
+  for (const [k, key] of items) {
+    const p = lm[k], v = angles[key]?.[i];
+    if (!p || p.visibility < 0.5 || !Number.isFinite(v)) continue;
+    const txt = `${Math.round(v)}°`;
+    const x = p.x * w + 8, y = p.y * h - 6;
+    const tw = ctx.measureText(txt).width;
+    ctx.fillStyle = 'rgba(15,23,42,.75)'; ctx.fillRect(x - 3, y - 12, tw + 6, 16);
+    ctx.fillStyle = '#fff'; ctx.fillText(txt, x, y);
+  }
+}
+
+// ───────────────────────────────────────────── 計測ツール（角度・距離）
+let tool = null;
+function onCanvasClick(clip, e) {
+  if (!tool || !clip.dispW) return;
+  const r = clip.canvas.getBoundingClientRect();
+  const p = { x: (e.clientX - r.left) / r.width, y: (e.clientY - r.top) / r.height };
+  clip.pending.push(p);
+  const need = tool === 'angle' ? 3 : 2;
+  if (clip.pending.length >= need) { clip.drawings.push({ type: tool, pts: clip.pending.slice(0, need) }); clip.pending = []; }
+  clip.render();
+}
+function drawMeasurements(ctx, clip, w, h) {
+  const sw = clip.srcW, sh = clip.srcH;
+  const toPx = (p) => ({ x: p.x * w, y: p.y * h });
+  const toSrc = (p) => ({ x: p.x * sw, y: p.y * sh });
+  const label = (txt, at) => {
+    ctx.font = '600 12px -apple-system, sans-serif';
+    const tw = ctx.measureText(txt).width;
+    ctx.fillStyle = 'rgba(250,250,250,.95)'; ctx.fillRect(at.x + 6, at.y - 18, tw + 8, 18);
+    ctx.fillStyle = '#0f172a'; ctx.fillText(txt, at.x + 10, at.y - 5);
+  };
+  const all = [...clip.drawings, ...(clip.pending.length ? [{ type: tool, pts: clip.pending, partial: true }] : [])];
+  for (const d of all) {
+    const P = d.pts.map(toPx);
+    ctx.strokeStyle = '#facc15'; ctx.fillStyle = '#facc15'; ctx.lineWidth = 2;
+    ctx.beginPath(); P.forEach((p, i) => (i ? ctx.lineTo(p.x, p.y) : ctx.moveTo(p.x, p.y))); ctx.stroke();
+    P.forEach((p) => { ctx.beginPath(); ctx.arc(p.x, p.y, 4, 0, Math.PI * 2); ctx.fill(); });
+    if (d.partial) continue;
+    const S = d.pts.map(toSrc);
+    if (d.type === 'angle') label(`${jointAngle(S[0], S[1], S[2]).toFixed(1)}°`, P[1]);
+    else {
+      const dx = S[1].x - S[0].x, dy = S[1].y - S[0].y;
+      if (d.type === 'vertical') {
+        const a = Math.abs(Math.atan2(dx, -dy) * 180 / Math.PI); const v = a > 90 ? 180 - a : a;
+        ctx.setLineDash([4, 4]); ctx.strokeStyle = 'rgba(250,204,21,.6)'; ctx.beginPath(); ctx.moveTo(P[0].x, P[0].y - 60); ctx.lineTo(P[0].x, P[0].y + 60); ctx.stroke(); ctx.setLineDash([]);
+        label(`鉛直から ${v.toFixed(1)}°`, P[1]);
+      } else if (d.type === 'horizontal') {
+        const a = Math.abs(Math.atan2(-dy, dx) * 180 / Math.PI); const v = a > 90 ? 180 - a : a;
+        ctx.setLineDash([4, 4]); ctx.strokeStyle = 'rgba(250,204,21,.6)'; ctx.beginPath(); ctx.moveTo(P[0].x - 60, P[0].y); ctx.lineTo(P[0].x + 60, P[0].y); ctx.stroke(); ctx.setLineDash([]);
+        label(`水平から ${v.toFixed(1)}°`, P[1]);
+      } else {
+        const px = Math.hypot(dx, dy);
+        const cm = pxToCm(clip, px);
+        label(Number.isFinite(cm) ? `${cm.toFixed(1)} cm（推定）` : `${px.toFixed(0)} px`, P[1]);
+      }
+    }
+  }
+}
+/** 身長入力時: 現在フレームの脚長（画素）から cm 換算 */
+function pxToCm(clip, px) {
+  const hcm = +$('#pHeight').value; const i = clip.frameIndexAt(clip.time);
+  if (!(hcm > 0) || i < 0 || !clip.frames[i].lm) return NaN;
+  const lm = clip.frames[i].lm; const sw = clip.srcW, sh = clip.srcH;
+  const d = (a, b) => Math.hypot((lm[a].x - lm[b].x) * sw, (lm[a].y - lm[b].y) * sh);
+  const leg = Math.max(d(23, 25) + d(25, 27), d(24, 26) + d(26, 28));
+  return leg ? (px / leg) * hcm * 0.49 : NaN;
+}
+
+// ───────────────────────────────────────────── 状態
+const A = new Clip('A');
+const B = new Clip('B');
+const viewer = new Viewer3D($('#c3d'));
+let playing = false;
+let rafId = 0;
+let lastTick = 0;
+
+function master() { return A.loaded ? A : B; }
+function bTimeFor(tA) { return B.start + (tA - A.start); }
+
+// ───────────────────────────────────────────── 再生制御（A を基準に B を同期）
+function updateTimeUI() {
+  const m = master(); const d = m.duration || 0;
+  $('#seek').value = d ? Math.round((m.time / d) * 1000) : 0;
+  $('#timeLabel').textContent = `${m.time.toFixed(2)} / ${d.toFixed(2)} s`;
+  update3D();
+  updateChartCursors();
+}
+
+function setTime(t) {
+  const m = master(); t = Math.max(0, Math.min(m.duration || 0, t));
+  m.time = t;
+  if (m === A && B.loaded && compareActive()) B.time = Math.max(0, Math.min(B.duration, bTimeFor(t)));
+  updateTimeUI();
+}
+
+function compareActive() { return B.loaded && !$('#panelB').classList.contains('hidden'); }
+
+function tick(now) {
+  if (!playing) return;
+  const m = master();
+  const rate = +$('#rate').value;
+  if (!m.hasVideo) {
+    m.virtualTime += ((now - lastTick) / 1000) * rate;
+    if (m.virtualTime >= m.duration) { m.virtualTime = 0; }
+  }
+  lastTick = now;
+  if (m === A && compareActive()) {
+    const tb = bTimeFor(A.time);
+    if (B.hasVideo) {
+      if (Math.abs(B.video.currentTime - tb) > 0.12) B.video.currentTime = Math.max(0, Math.min(B.duration, tb));
+    } else B.virtualTime = tb;
+    B.render();
+  }
+  m.render();
+  updateTimeUI();
+  rafId = requestAnimationFrame(tick);
+}
+
+function play() {
+  if (playing) return pause();
+  const m = master(); if (!m.loaded) return;
+  playing = true; $('#btnPlay').textContent = '❚❚ 停止';
+  const rate = +$('#rate').value;
+  for (const c of [A, B]) if (c.hasVideo && (c === m || compareActive())) { c.video.playbackRate = rate; c.video.play().catch(() => {}); }
+  lastTick = performance.now(); rafId = requestAnimationFrame(tick);
+}
+function pause() {
+  playing = false; $('#btnPlay').textContent = '▶ 再生';
+  for (const c of [A, B]) if (c.hasVideo) c.video.pause();
+  cancelAnimationFrame(rafId);
+  setTime(master().time);
+}
+for (const c of [A, B]) c.video.addEventListener('ended', () => { if (c === master()) pause(); });
+for (const c of [A, B]) c.video.addEventListener('seeked', () => c.render());
+
+$('#btnPlay').onclick = play;
+$('#seek').oninput = (e) => { const m = master(); setTime((+e.target.value / 1000) * (m.duration || 0)); };
+$('#rate').onchange = () => { for (const c of [A, B]) if (c.hasVideo) c.video.playbackRate = +$('#rate').value; };
+const stepFrame = (dir) => { pause(); const m = master(); const dt = m.fps ? 1 / m.fps : 1 / 30; setTime(m.time + dir * dt); };
+$('#btnStepF').onclick = () => stepFrame(1);
+$('#btnStepB').onclick = () => stepFrame(-1);
+for (const id of ['showSkel', 'showAngles', 'trail']) $('#' + id).addEventListener('change', () => { A.render(); B.render(); });
+$$('[data-view]').forEach((b) => (b.onclick = () => viewer.setView(b.dataset.view)));
+$$('#toolSeg button').forEach((b) => (b.onclick = () => {
+  tool = tool === b.dataset.tool ? null : b.dataset.tool;
+  $$('#toolSeg button').forEach((x) => x.classList.toggle('on', x.dataset.tool === tool));
+  for (const c of [A, B]) { c.pending = []; c.canvas.classList.toggle('tool', !!tool); c.canvas.style.pointerEvents = tool ? 'auto' : 'none'; c.render(); }
+  if (tool) toast(tool === 'angle' ? '3点をクリック（2点目が角の頂点）' : '2点をクリック');
+}));
+$('#btnClearDraw').onclick = () => { for (const c of [A, B]) { c.drawings = []; c.pending = []; c.render(); } };
+document.addEventListener('keydown', (e) => {
+  if (['INPUT', 'SELECT', 'TEXTAREA'].includes(document.activeElement?.tagName)) return;
+  if (e.code === 'Space') { e.preventDefault(); play(); }
+  if (e.code === 'ArrowRight') { e.preventDefault(); stepFrame(1); }
+  if (e.code === 'ArrowLeft') { e.preventDefault(); stepFrame(-1); }
+  if (e.code === 'Escape' && tool) $(`#toolSeg button[data-tool="${tool}"]`).click();
+});
+
+function enablePlayback() {
+  const on = A.loaded || B.loaded;
+  for (const id of ['btnPlay', 'seek', 'btnStepB', 'btnStepF']) $('#' + id).disabled = !on;
+}
+
+// ───────────────────────────────────────────── 3D 表示とライブ角度
+function update3D() {
+  const sk = [];
+  const iA = A.frameIndexAt(A.time);
+  if (iA >= 0 && A.frames[iA].world) sk.push({ world: A.frames[iA].world, label: compareActive() && B.frames ? 'A ' + (A.name || '') : '', color: compareActive() && B.frames ? COLOR_A : null });
+  if (compareActive() && B.frames) {
+    const iB = B.frameIndexAt(B.time);
+    if (iB >= 0 && B.frames[iB].world) sk.push({ world: B.frames[iB].world, color: COLOR_B, alpha: 0.85, label: 'B ' + $('#labelB').value });
+  }
+  // ライブ角度
+  const live = $('#live');
+  const showLive = iA >= 0 && !!A.angles;
+  viewer.centerX = showLive ? 0.36 : 0.5;
+  viewer.set(sk);
+  if (!showLive) { live.innerHTML = ''; live.style.display = 'none'; return; }
+  live.style.display = 'block';
+  const rows = [['体幹前傾', 'trunkFlex'], ['体幹側屈', 'trunkLat'], ['肩屈曲', 'shoulderFlex'], ['肩外転', 'shoulderAbd'], ['肘屈曲', 'elbowFlex'], ['股屈曲', 'hipFlex'], ['股外転', 'hipAbd'], ['膝屈曲', 'kneeFlex'], ['足背屈', 'ankleDF']];
+  const v = (k) => { const x = A.angles[k]?.[iA]; return Number.isFinite(x) ? Math.round(x) + '°' : '—'; };
+  live.innerHTML = `<table><tr><th></th><th>左</th><th>右</th></tr>${rows.map(([lb, k]) => A.angles[k] ? `<tr><td>${lb}</td><td class="n" colspan="2" style="text-align:center">${v(k)}</td></tr>` : `<tr><td>${lb}</td><td class="n">${v(k + '_L')}</td><td class="n">${v(k + '_R')}</td></tr>`).join('')}</table>`;
+}
+
+// ───────────────────────────────────────────── 動画の読み込み
+for (const c of [A, B]) {
+  const drop = $('.drop', c.side); const input = $('input[type=file]', drop);
+  drop.onclick = () => input.click();
+  input.onchange = () => input.files[0] && openVideo(c, input.files[0]);
+  drop.ondragover = (e) => { e.preventDefault(); drop.classList.add('over'); };
+  drop.ondragleave = () => drop.classList.remove('over');
+  drop.ondrop = (e) => { e.preventDefault(); drop.classList.remove('over'); const f = e.dataTransfer.files[0]; if (f) openVideo(c, f); };
+  $('.setStart', c.side).onclick = () => { $('.tStart', c.side).value = c.time.toFixed(2); };
+  $('.setEnd', c.side).onclick = () => { $('.tEnd', c.side).value = c.time.toFixed(2); };
+  $('.analyze', c.side).onclick = () => runAnalysis(c);
+}
+// ステージへのドロップでも読み込み
+$('#panelA .stage').ondragover = (e) => e.preventDefault();
+$('#panelA .stage').ondrop = (e) => { e.preventDefault(); const f = e.dataTransfer.files[0]; if (f) openVideo(A, f); };
+
+async function openVideo(c, file) {
+  try {
+    pause();
+    if (c === B) { $('#panelB').classList.remove('hidden'); $('#vrow').classList.add('compare'); }
+    await c.loadFile(file);
+    c.drawings = [];
+    enablePlayback(); setTime(0);
+    if (c === A) { renderAll(); toast('動画を読み込みました。解析区間を確認して「解析開始」を押してください'); }
+    else { renderAll(); toast('比較動画を読み込みました。「比較動画を解析」を押してください'); }
+    A.layout(); B.layout();
+  } catch (e) { toast('読み込みに失敗しました: ' + e.message, 5000); }
+}
+
+$('#btnClearB').onclick = () => {
+  pause(); B.video.removeAttribute('src'); B.video.load(); B.reset(); B.drawings = [];
+  B.stage.classList.add('empty'); $('.fname', B.side).textContent = ''; $('.analyze', B.side).disabled = true;
+  $('#panelB').classList.add('hidden'); $('#vrow').classList.remove('compare');
+  renderAll(); A.layout(); update3D();
+};
+$('#labelB').oninput = () => { $('#titleB').textContent = '動画B：' + $('#labelB').value; };
+
+// ───────────────────────────────────────────── 解析
+function seekTo(video, t) {
+  return new Promise((resolve) => {
+    let done = false;
+    const fin = () => { if (done) return; done = true; video.removeEventListener('seeked', fin); resolve(); };
+    video.addEventListener('seeked', fin);
+    setTimeout(fin, 3000);
+    video.currentTime = t;
+  });
+}
+
+let busy = false;
+async function runAnalysis(c) {
+  if (busy || !c.hasVideo) return;
+  busy = true; pause();
+  const prog = $('.progress', c.side), bar = $('.bar', prog), ptext = $('.ptext', prog);
+  prog.classList.remove('hidden');
+  const btns = $$('.analyze'); btns.forEach((b) => (b.disabled = true));
+  try {
+    ptext.textContent = 'AI モデルを準備中…'; bar.style.width = '2%';
+    const delegate = await initPose();
+    const v = c.video; const dur = v.duration;
+    let t0 = Math.max(0, +$('.tStart', c.side).value || 0);
+    let t1 = Math.min(dur, +$('.tEnd', c.side).value || dur);
+    if (t1 - t0 < 0.5) { t0 = 0; t1 = dur; }
+    const span = t1 - t0;
+    const fps = span <= 30 ? 30 : Math.max(10, Math.floor(1200 / span));
+    const n = Math.floor(span * fps);
+    const frames = [];
+    const started = performance.now();
+    beginSequence(t0 * 1000);
+    for (let k = 0; k < n; k++) {
+      const t = t0 + k / fps;
+      await seekTo(v, t);
+      const r = detect(v, t * 1000);
+      frames.push({ t, lm: r?.lm || null, world: r?.world || null });
+      if (k % 2 === 0) {
+        c.render(r?.lm);
+        const el = (performance.now() - started) / 1000; const eta = (el / (k + 1)) * (n - k - 1);
+        bar.style.width = `${((k + 1) / n) * 100}%`;
+        ptext.textContent = `骨格を推定中 ${k + 1}/${n} フレーム（残り約 ${Math.ceil(eta)} 秒）`;
+        $('#timeLabel').textContent = `${t.toFixed(2)} / ${dur.toFixed(2)} s`;
+      }
+    }
+    ptext.textContent = '動作を解析中…';
+    await new Promise((r) => setTimeout(r, 20));
+    c.frames = frames; c.fps = fps; c.W = v.videoWidth; c.H = v.videoHeight; c.start = t0; c.end = t1; c.delegate = delegate;
+    computeResults(c);
+    ptext.textContent = 'スナップショットを作成中…';
+    await captureSnapshots(c);
+    await seekTo(v, t0);
+    bar.style.width = '100%'; ptext.textContent = `完了（${n} フレーム, ${fps} fps 解析）`;
+    renderAll(); setTime(c === A ? t0 : A.loaded ? A.time : t0);
+    toast('解析が完了しました');
+  } catch (e) {
+    console.error(e);
+    ptext.textContent = 'エラー: ' + e.message;
+    toast('解析に失敗しました: ' + e.message, 6000);
+  } finally {
+    busy = false; A.syncControls(); B.syncControls();
+  }
+}
+
+function computeResults(c) {
+  const mode = $('#mode').value;
+  const ctx = { W: c.W, H: c.H, fps: c.fps, mode, heightCm: +$('#pHeight').value || 0, affected: $('#pAffected').value };
+  c.mode = mode;
+  c.result = analyze(c.frames, ctx);
+  c.angles = computeAngles3D(c.frames, c.fps);
+  c.angleSummary = summarizeAngles(c.angles);
+  c.plan = buildPlan(c.result.findings, { affected: ctx.affected });
+}
+
+async function captureSnapshots(c) {
+  c.snapshots = {};
+  if (!c.hasVideo || !c.plan) return;
+  const targets = c.plan.problems.filter((p) => Number.isInteger(p.frame) && p.frame >= 0 && p.frame < c.frames.length);
+  const cv = document.createElement('canvas');
+  const W = 480, H = Math.round((480 * c.H) / c.W);
+  cv.width = W; cv.height = H;
+  const ctx = cv.getContext('2d');
+  for (const p of targets) {
+    const key = p.frame;
+    if (c.snapshots[key]) continue;
+    await seekTo(c.video, c.frames[key].t);
+    ctx.drawImage(c.video, 0, 0, W, H);
+    drawSkeleton(ctx, c.frames[key].lm, W, H, { scale: 0.8 });
+    c.snapshots[key] = cv.toDataURL('image/jpeg', 0.82);
+  }
+}
+
+// ───────────────────────────────────────────── 結果の描画
+function renderAll() {
+  const c = A.result ? A : null;
+  $('#btnSave').disabled = $('#btnCsv').disabled = $('#btnPdf').disabled = !A.result;
+  $('#tabCompare').classList.toggle('hidden', !(A.result && B.result));
+  if (!c) {
+    $('#tab-summary').innerHTML = '<div class="empty-msg">動画を読み込み「解析開始」を押すと、AI が骨格を推定し結果が表示されます。</div>';
+    for (const id of ['problems', 'program', 'charts', 'metrics', 'compare']) $('#tab-' + id).innerHTML = '';
+    update3D();
+    return;
+  }
+  renderSummary(c); renderProblems(c); renderProgram(c); renderCharts(); renderMetrics(); renderCompare();
+  update3D();
+}
+
+const sevBadge = (s) => `<span class="badge sev${s}">${{ 1: '軽度', 2: '中等度', 3: '重度' }[s] || ''}</span>`;
+
+function renderSummary(c) {
+  const r = c.result, plan = c.plan, q = r.quality;
+  const kpis = r.metrics.slice(0, 8).map((m) => `<div class="kpi ${m.status}"><div class="k">${esc(m.label)}</div><div class="v">${esc(m.display)}</div><div class="n">目安: ${esc(m.normal || '—')}</div></div>`).join('');
+  const chips = plan.problems.map((p) => `<span class="badge sev${p.severity}">${esc(p.title)}${p.sideLabel ? `（${p.sideLabel}）` : ''}</span>`).join('');
+  $('#tab-summary').innerHTML = `
+    <div class="summary-head">${kpis}</div>
+    <div class="summary-text">${esc(plan.summary)}</div>
+    ${plan.problems.length ? `<h3 class="section">抽出された問題点（${plan.problems.length} 項目）</h3><div class="prob-list-mini">${chips}</div>` : ''}
+    ${r.notes.length ? `<ul class="notes">${r.notes.map((n) => `<li>${esc(n)}</li>`).join('')}</ul>` : ''}
+    <p class="muted small" style="margin-top:12px">解析課題: ${esc(MODE_LABEL[r.task] || r.task)} ／ 撮影方向の推定: ${q.view === 'frontal' ? '正面' : '側方'} ／ 解析フレーム: ${q.frames}（${q.fps} fps） ／ 人物検出率: ${Math.round(q.detectedRatio * 100)}% ／ 推論: ${c.delegate || '-'}</p>
+    <p class="disclaimer">※ 本ソフトウェアの結果は単眼カメラ動画からの AI 推定値に基づく参考情報です。撮影条件により誤差が生じます。診断・治療方針の決定は、必ず担当療法士・医師による評価と臨床判断に基づいて行ってください。</p>`;
+}
+
+function renderProblems(c) {
+  const plan = c.plan;
+  if (!plan.problems.length) { $('#tab-problems').innerHTML = '<div class="empty-msg">基準値から外れた項目は検出されませんでした。</div>'; return; }
+  $('#tab-problems').innerHTML = plan.problems.map((p) => {
+    const snap = Number.isInteger(p.frame) ? c.snapshots[p.frame] : null;
+    return `<div class="problem">
+      <div>
+        <h4>${sevBadge(p.severity)} ${esc(p.title)} ${p.sideLabel ? `<span class="badge ${p.isAffected ? 'tag-aff' : 'sev1'}">${p.sideLabel}${p.isAffected ? '（患側）' : ''}</span>` : ''} <span class="muted small">${esc(p.category)}</span></h4>
+        <div class="evidence">📐 ${esc(p.evidence)}</div>
+        <p class="desc">${esc(p.description)}</p>
+        <div class="cols">
+          <div><h5>考えられる原因</h5><ul>${p.causes.map((x) => `<li>${esc(x)}</li>`).join('')}</ul></div>
+          <div><h5>推奨される追加評価</h5><ul>${p.checks.map((x) => `<li>${esc(x)}</li>`).join('')}</ul></div>
+        </div>
+        <h5 style="margin:8px 0 2px;color:var(--accent);font-size:12px">改善の方針</h5><ul>${p.strategies.map((x) => `<li>${esc(x)}</li>`).join('')}</ul>
+      </div>
+      <div>${snap ? `<img class="snap" src="${snap}" data-frame="${p.frame}" title="クリックでこの場面へ移動"/><div class="snap-cap">${c.frames[p.frame].t.toFixed(2)} 秒の場面（クリックで移動）</div>` : (Number.isInteger(p.frame) ? `<button class="mini" data-frame="${p.frame}">該当場面へ移動</button>` : '')}</div>
+    </div>`;
+  }).join('');
+  $$('#tab-problems [data-frame]').forEach((el) => (el.onclick = () => { pause(); setTime(A.frames[+el.dataset.frame].t); }));
+}
+
+function exHtml(e, i) {
+  return `<div class="ex"><h4><span class="num">${i + 1}</span>${esc(e.name)}</h4>
+    <dl><dt>目的</dt><dd>${esc(e.aim)}</dd><dt>方法</dt><dd>${esc(e.method)}</dd><dt>回数・量</dt><dd>${esc(e.dose)}</dd><dt>段階づけ</dt><dd>${esc(e.progression)}</dd><dt>注意点</dt><dd>${esc(e.caution)}</dd></dl>
+    <div class="for">対象となる問題点: ${e.problems.map(esc).join('、')}${e.sides.length ? ` ／ 重点側: ${e.sides.join('・')}` : ''}</div></div>`;
+}
+
+function renderProgram(c) {
+  const plan = c.plan;
+  if (!plan.problems.length) { $('#tab-program').innerHTML = '<div class="empty-msg">問題点が検出されなかったため、訓練の提案はありません。</div>'; return; }
+  const main = plan.program.slice(0, 6), more = plan.program.slice(6);
+  $('#tab-program').innerHTML = `
+    <h3 class="section">改善の方針</h3>
+    <ul class="strategies">${plan.strategies.map((s) => `<li>${esc(s)}</li>`).join('')}</ul>
+    <h3 class="section">優先度の高い訓練プログラム</h3>
+    ${main.map(exHtml).join('')}
+    ${more.length ? `<details><summary style="cursor:pointer;margin:8px 0;font-weight:600">その他の訓練候補（${more.length}）</summary>${more.map((e, i) => exHtml(e, i + main.length)).join('')}</details>` : ''}
+    <p class="disclaimer">※ 訓練内容・負荷量は一般的な目安です。対象者の病態・禁忌（術後の制限、心肺機能、疼痛など）に応じて担当療法士が調整してください。</p>`;
+}
+
+// グラフ
+let chartRegs = [];
+function chartBox(container, series, t, title) {
+  const box = document.createElement('div'); box.className = 'chart-box';
+  box.innerHTML = `<div class="ct"><span>${esc(title || series.title)}</span><span>${legendHtml(series)}</span></div><canvas></canvas>`;
+  container.appendChild(box);
+  const cv = $('canvas', box);
+  const reg = { cv, series, t, map: null };
+  reg.draw = () => { reg.map = drawChart(cv, series, t, { cursor: A.loaded ? A.time - (series.relative ? A.start : 0) : null }); };
+  cv.onclick = (e) => { if (!reg.map) return; const r = cv.getBoundingClientRect(); pause(); setTime(reg.map.xToTime(e.clientX - r.left) + (series.relative ? A.start : 0)); };
+  chartRegs.push(reg);
+  requestAnimationFrame(reg.draw);
+}
+let cursorPending = false;
+function updateChartCursors() {
+  if (cursorPending || !$('#tab-charts').classList.contains('active')) return;
+  cursorPending = true;
+  setTimeout(() => { cursorPending = false; chartRegs.forEach((r) => r.cv.isConnected && r.draw()); }, playing ? 120 : 0);
+}
+
+function angleSeries(def) {
+  const cmp = compareActive() && B.angles;
+  const lines = [];
+  const tA = A.frames.map((f) => f.t - (cmp ? A.start : 0));
+  const tB = cmp ? B.frames.map((f) => f.t - B.start) : null;
+  if (def.sided) {
+    lines.push({ label: cmp ? 'A 左' : '左', data: A.angles[def.key + '_L'], t: tA, color: '#2563eb' });
+    lines.push({ label: cmp ? 'A 右' : '右', data: A.angles[def.key + '_R'], t: tA, color: '#e8590c' });
+    if (cmp) {
+      lines.push({ label: 'B 左', data: B.angles[def.key + '_L'], t: tB, color: '#93c5fd', dash: [5, 4] });
+      lines.push({ label: 'B 右', data: B.angles[def.key + '_R'], t: tB, color: '#fdba74', dash: [5, 4] });
+    }
+  } else {
+    lines.push({ label: cmp ? 'A' : def.label.split(' ')[0], data: A.angles[def.key], t: tA, color: COLOR_A });
+    if (cmp) lines.push({ label: 'B', data: B.angles[def.key], t: tB, color: COLOR_B, dash: [5, 4] });
+  }
+  return { title: def.label, unit: '°', lines, band: def.band, relative: !!cmp };
+}
+
+function renderCharts() {
+  chartRegs = [];
+  const el = $('#tab-charts'); el.innerHTML = '';
+  const r = A.result;
+  const h1 = document.createElement('h3'); h1.className = 'section'; h1.textContent = `課題別の解析グラフ（${MODE_LABEL[r.task] || ''}）`; el.appendChild(h1);
+  const g1 = document.createElement('div'); g1.className = 'angle-grid'; el.appendChild(g1);
+  const tA = A.frames.map((f) => f.t);
+  r.series.forEach((s) => chartBox(g1, s, tA));
+  const h2 = document.createElement('h3'); h2.className = 'section'; h2.textContent = '3D 関節角度（全関節）' + (compareActive() && B.angles ? ' ― 実線: A ／ 破線: B（各解析開始からの時間）' : ''); el.appendChild(h2);
+  const g2 = document.createElement('div'); g2.className = 'angle-grid'; el.appendChild(g2);
+  ANGLE_DEFS.forEach((d) => chartBox(g2, angleSeries(d), tA));
+  const p = document.createElement('p'); p.className = 'disclaimer'; p.textContent = 'グラフをクリックすると、その時点の動画へ移動します。3D 角度は単眼動画からの推定値で、カメラから遠い側やカメラ方向の動きは誤差が大きくなります。'; el.appendChild(p);
+}
+
+function renderMetrics() {
+  const r = A.result; const cmp = compareActive() && B.result && B.result.task === r.task;
+  const bMap = cmp ? Object.fromEntries(B.result.metrics.map((m) => [m.label, m])) : {};
+  const st = { ok: '良好', warn: '注意', bad: '要改善' };
+  let html = `<h3 class="section">課題別の計測値</h3><table class="mt"><tr><th>項目</th><th>${cmp ? 'A' : '計測値'}</th>${cmp ? `<th>B（${esc($('#labelB').value)}）</th>` : ''}<th>目安</th><th>判定</th></tr>`;
+  html += r.metrics.map((m) => `<tr><td>${esc(m.label)}</td><td class="v">${esc(m.display)}</td>${cmp ? `<td class="v">${esc(bMap[m.label]?.display ?? '—')}</td>` : ''}<td>${esc(m.normal || '')}</td><td class="status-${m.status}">${st[m.status] || ''}</td></tr>`).join('');
+  html += '</table>';
+  const bAng = compareActive() && B.angleSummary ? Object.fromEntries(B.angleSummary.map((x) => [x.key, x])) : null;
+  html += `<h3 class="section" style="margin-top:18px">3D 関節角度の要約（解析区間内）</h3><table class="mt"><tr><th>関節</th><th>最大</th><th>最小</th><th>可動範囲</th><th>平均</th>${bAng ? '<th>B 可動範囲</th><th>差（A−B）</th>' : ''}</tr>`;
+  html += A.angleSummary.map((x) => {
+    const b = bAng?.[x.key];
+    return `<tr><td>${esc(x.label)}</td><td class="v">${fmt(x.max, 0, '°')}</td><td class="v">${fmt(x.min, 0, '°')}</td><td class="v">${fmt(x.rom, 0, '°')}</td><td>${fmt(x.mean, 0, '°')}</td>${bAng ? `<td class="v">${fmt(b?.rom, 0, '°')}</td><td>${fmt(x.rom - (b?.rom ?? NaN), 0, '°')}</td>` : ''}</tr>`;
+  }).join('');
+  html += '</table>';
+  $('#tab-metrics').innerHTML = html;
+}
+
+function renderCompare() {
+  const el = $('#tab-compare');
+  if (!(A.result && B.result)) { el.innerHTML = ''; return; }
+  const same = A.result.task === B.result.task;
+  const lb = esc($('#labelB').value);
+  const aIds = new Set(A.plan.problems.map((p) => p.id + (p.side || '')));
+  const bIds = new Set(B.plan.problems.map((p) => p.id + (p.side || '')));
+  const label = (p) => `${esc(p.title)}${p.sideLabel ? `（${p.sideLabel}）` : ''}`;
+  const resolved = B.plan.problems.filter((p) => !aIds.has(p.id + (p.side || '')));
+  const added = A.plan.problems.filter((p) => !bIds.has(p.id + (p.side || '')));
+  const kept = A.plan.problems.filter((p) => bIds.has(p.id + (p.side || '')));
+  const bMap = Object.fromEntries(B.result.metrics.map((m) => [m.label, m]));
+  const rank = { ok: 0, warn: 1, bad: 2 };
+  const rows = A.result.metrics.filter((m) => bMap[m.label]).map((m) => {
+    const b = bMap[m.label]; const d = rank[b.status] - rank[m.status];
+    const mark = d > 0 ? '<span class="cmp-up">▲ 改善</span>' : d < 0 ? '<span class="cmp-down">▼ 低下</span>' : '<span class="muted">→</span>';
+    const diff = Number.isFinite(m.value) && Number.isFinite(b.value) ? fmt(m.value - b.value, 1, m.unit) : '—';
+    return `<tr><td>${esc(m.label)}</td><td class="v">${esc(b.display)}</td><td class="v">${esc(m.display)}</td><td>${diff}</td><td>${mark}</td></tr>`;
+  }).join('');
+  el.innerHTML = `
+    ${same ? '' : '<p class="notes">A と B の解析課題が異なるため、問題点のみ比較しています。同じ課題で解析すると計測値も比較できます。</p>'}
+    <p class="muted small">B（${lb}）を基準に、A（今回）の変化を表示します。判定の変化（良好/注意/要改善）で「改善・低下」を表示しています。</p>
+    <div class="summary-head">
+      <div class="kpi ok"><div class="k">解消した問題点</div><div class="v">${resolved.length}</div><div class="n">${resolved.map(label).join('、') || '—'}</div></div>
+      <div class="kpi warn"><div class="k">継続している問題点</div><div class="v">${kept.length}</div><div class="n">${kept.map(label).join('、') || '—'}</div></div>
+      <div class="kpi bad"><div class="k">新たに検出された問題点</div><div class="v">${added.length}</div><div class="n">${added.map(label).join('、') || '—'}</div></div>
+    </div>
+    ${rows ? `<h3 class="section" style="margin-top:16px">計測値の比較</h3><table class="mt"><tr><th>項目</th><th>B（${lb}）</th><th>A（今回）</th><th>差（A−B）</th><th>変化</th></tr>${rows}</table>` : ''}
+    <p class="disclaimer">関節角度の重ね合わせは「関節角度グラフ」タブ、3D 骨格の重ね合わせは上部の 3D ビューで確認できます（再生すると A と B が解析開始時刻を揃えて同期再生されます）。</p>`;
+}
+
+// タブ
+$$('.tabs button').forEach((b) => (b.onclick = () => {
+  $$('.tabs button').forEach((x) => x.classList.toggle('active', x === b));
+  $$('.tab').forEach((t) => t.classList.toggle('active', t.id === 'tab-' + b.dataset.tab));
+  if (b.dataset.tab === 'charts') chartRegs.forEach((r) => r.draw());
+}));
+
+// 課題のヒント
+function updateHint() { const m = $('#mode').value; $('#modeHint').textContent = (MODES[m === 'gait_auto' ? 'gait_sagittal' : m]?.hint || '') + (m === 'gait_auto' ? ' 正面・側方は自動で判定します。' : ''); }
+$('#mode').onchange = () => {
+  updateHint();
+  for (const c of [A, B]) if (c.frames) { computeResults(c); }
+  if (A.frames) { renderAll(); toast('解析課題を変更し、再計算しました（スナップショットは再解析で更新されます）'); }
+};
+for (const id of ['pHeight', 'pAffected']) $('#' + id).addEventListener('change', () => { for (const c of [A, B]) if (c.frames) computeResults(c); if (A.frames) renderAll(); });
+updateHint();
+$('#pDate').valueAsDate = new Date();
+
+// ───────────────────────────────────────────── 保存・読み込み・出力
+function patient() {
+  return { name: $('#pName').value, date: $('#pDate').value, age: $('#pAge').value, sex: $('#pSex').value, height: $('#pHeight').value, affected: $('#pAffected').value, dx: $('#pDx').value, therapist: $('#pTherapist').value };
+}
+function setPatient(p = {}) {
+  $('#pName').value = p.name || ''; $('#pDate').value = p.date || ''; $('#pAge').value = p.age || ''; $('#pSex').value = p.sex || '';
+  $('#pHeight').value = p.height || ''; $('#pAffected').value = p.affected || ''; $('#pDx').value = p.dx || ''; $('#pTherapist').value = p.therapist || '';
+}
+const clipData = (c) => c.frames && { name: c.name, W: c.W, H: c.H, fps: c.fps, start: c.start, end: c.end, frames: c.frames, snapshots: c.snapshots };
+const baseName = () => `${$('#pName').value || '動作解析'}_${$('#pDate').value || ''}`.replace(/[\\/:*?"<>|]/g, '_');
+
+async function saveText(name, content, ext) {
+  if (window.native) { const r = await window.native.saveText(name, content, ext); if (r.ok) toast('保存しました: ' + r.filePath); return; }
+  const blob = new Blob([ext === 'csv' ? '﻿' + content : content], { type: 'text/plain' });
+  const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; a.click();
+}
+
+$('#btnSave').onclick = () => {
+  const data = { app: 'rehab-motion-analysis', version: 1, savedAt: new Date().toISOString(), patient: patient(), mode: $('#mode').value, labelB: $('#labelB').value, A: clipData(A), B: clipData(B) };
+  saveText(baseName() + '.json', JSON.stringify(data), 'json');
+};
+
+$('#btnOpen').onclick = async () => {
+  let text;
+  if (window.native) text = await window.native.openJson();
+  else text = await new Promise((res) => { const i = document.createElement('input'); i.type = 'file'; i.accept = '.json'; i.onchange = () => i.files[0].text().then(res); i.click(); });
+  if (!text) return;
+  try {
+    const d = JSON.parse(text);
+    if (d.app !== 'rehab-motion-analysis') throw new Error('このアプリの解析データではありません');
+    pause(); setPatient(d.patient); $('#mode').value = d.mode; updateHint(); $('#labelB').value = d.labelB || '比較'; $('#labelB').oninput();
+    for (const [c, cd] of [[A, d.A], [B, d.B]]) {
+      c.video.removeAttribute('src'); c.reset(); c.drawings = [];
+      if (!cd) { if (c === B) $('#btnClearB').onclick(); continue; }
+      Object.assign(c, { name: cd.name, W: cd.W, H: cd.H, fps: cd.fps, start: cd.start, end: cd.end, frames: cd.frames, snapshots: cd.snapshots || {}, virtualTime: cd.start });
+      c.stage.classList.remove('empty');
+      $('.fname', c.side).textContent = `${cd.name}（保存データ・動画なし）`;
+      if (c === B) { $('#panelB').classList.remove('hidden'); $('#vrow').classList.add('compare'); }
+      computeResults(c); c.layout();
+    }
+    enablePlayback(); renderAll(); setTime(A.start);
+    toast('解析データを読み込みました（同じ動画を読み込むと映像付きで確認できます）', 4000);
+  } catch (e) { toast('読み込みに失敗しました: ' + e.message, 5000); }
+};
+
+$('#btnCsv').onclick = () => {
+  const keys = Object.keys(A.angles);
+  const labelOf = (k) => { const [base, s] = k.split('_'); const d = ANGLE_DEFS.find((x) => x.key === base); return `${d.label}${s ? (s === 'L' ? '_左' : '_右') : ''}`; };
+  const extra = A.result.series.flatMap((s) => s.lines.map((l) => ({ name: `${s.title}_${l.label}`, data: l.data })));
+  const head = ['時間(秒)', ...keys.map(labelOf), ...extra.map((e) => e.name)];
+  const lines = [head.map((h) => `"${h.replace(/"/g, '""')}"`).join(',')];
+  A.frames.forEach((f, i) => {
+    const row = [f.t.toFixed(3), ...keys.map((k) => fmtNum(A.angles[k][i])), ...extra.map((e) => fmtNum(e.data[i]))];
+    lines.push(row.join(','));
+  });
+  saveText(baseName() + '_関節角度.csv', lines.join('\n'), 'csv');
+};
+const fmtNum = (v) => (Number.isFinite(v) ? v.toFixed(2) : '');
+
+$('#btnPdf').onclick = async () => {
+  buildReport();
+  await new Promise((r) => setTimeout(r, 120));
+  if (window.native) { const r = await window.native.savePdf(baseName() + '_レポート.pdf'); if (r.ok) toast('PDF を保存しました'); }
+  else window.print();
+};
+
+function chartImage(series, t, w = 900, h = 220) {
+  const cv = document.createElement('canvas');
+  cv.style.width = w + 'px'; cv.style.height = h + 'px';
+  Object.defineProperty(cv, 'clientWidth', { value: w }); Object.defineProperty(cv, 'clientHeight', { value: h });
+  drawChart(cv, series, t);
+  return cv.toDataURL('image/png');
+}
+
+function buildReport() {
+  const p = patient(); const r = A.result; const plan = A.plan;
+  const aff = { L: '左', R: '右' }[p.affected] || 'なし/両側';
+  const tA = A.frames.map((f) => f.t);
+  const metricsRows = r.metrics.map((m) => `<tr><td>${esc(m.label)}</td><td><b>${esc(m.display)}</b></td><td>${esc(m.normal || '')}</td><td>${{ ok: '良好', warn: '注意', bad: '要改善' }[m.status]}</td></tr>`).join('');
+  const probs = plan.problems.map((x) => `<div class="rp"><div>
+      <h3>${esc(x.title)}${x.sideLabel ? `（${x.sideLabel}${x.isAffected ? '・患側' : ''}）` : ''} ― ${x.severityLabel}</h3>
+      <div class="ev">${esc(x.evidence)}</div>
+      <b style="font-size:9pt">考えられる原因</b><ul>${x.causes.slice(0, 4).map((c) => `<li>${esc(c)}</li>`).join('')}</ul>
+      <b style="font-size:9pt">追加評価</b><ul><li>${x.checks.map(esc).join('、')}</li></ul>
+      <b style="font-size:9pt">改善の方針</b><ul>${x.strategies.map((c) => `<li>${esc(c)}</li>`).join('')}</ul>
+    </div><div>${Number.isInteger(x.frame) && A.snapshots[x.frame] ? `<img src="${A.snapshots[x.frame]}"/>` : ''}</div></div>`).join('');
+  const exs = plan.program.slice(0, 8).map((e, i) => `<div class="rex"><b>${i + 1}. ${esc(e.name)}</b><br/>目的: ${esc(e.aim)}<br/>方法: ${esc(e.method)}<br/>回数: ${esc(e.dose)} ／ 段階づけ: ${esc(e.progression)}<br/>注意: ${esc(e.caution)}<br/><span style="color:#475569">対象: ${e.problems.map(esc).join('、')}</span></div>`).join('');
+  const charts = r.series.slice(0, 3).map((s) => `<div><b style="font-size:9.5pt">${esc(s.title)}</b><img class="chart-img" src="${chartImage(s, tA)}"/></div>`).join('');
+  const angRows = A.angleSummary.map((x) => `<tr><td>${esc(x.label)}</td><td>${fmt(x.max, 0, '°')}</td><td>${fmt(x.min, 0, '°')}</td><td>${fmt(x.rom, 0, '°')}</td></tr>`).join('');
+  let cmpHtml = '';
+  if (B.result && compareActive()) cmpHtml = `<h2>比較（B: ${esc($('#labelB').value)}）</h2>` + $('#tab-compare').innerHTML.replace(/class="disclaimer"[^>]*>[^<]*<\/p>/g, '>');
+  $('#report').innerHTML = `
+    <h1>動作解析レポート</h1>
+    <table class="meta"><tr><td>氏名/ID: <b>${esc(p.name || '—')}</b></td><td>評価日: ${esc(p.date || '—')}</td><td>年齢: ${esc(p.age || '—')}</td><td>性別: ${esc(p.sex || '—')}</td><td>身長: ${esc(p.height ? p.height + ' cm' : '—')}</td><td>患側: ${aff}</td></tr>
+    <tr><td colspan="4">診断名・主訴: ${esc(p.dx || '—')}</td><td colspan="2">担当: ${esc(p.therapist || '—')}</td></tr>
+    <tr><td colspan="6">解析課題: ${esc(MODE_LABEL[r.task] || r.task)} ／ 動画: ${esc(A.name)}（${A.start.toFixed(1)}〜${A.end.toFixed(1)} 秒, ${A.fps} fps 解析, 人物検出率 ${Math.round(r.quality.detectedRatio * 100)}%）</td></tr></table>
+    <h2>総合所見</h2><div class="summary-text">${esc(plan.summary)}</div>
+    ${r.notes.length ? `<p style="font-size:9pt;color:#92400e">${r.notes.map(esc).join('<br/>')}</p>` : ''}
+    <h2>計測値</h2><table><tr><th>項目</th><th>計測値</th><th>目安</th><th>判定</th></tr>${metricsRows}</table>
+    <h2>問題点と改善の方針</h2>${probs || '<p>基準値から外れた項目はありませんでした。</p>'}
+    <h2 class="pb">訓練プログラム（優先度順）</h2>${exs || '<p>—</p>'}
+    <h2>解析グラフ</h2>${charts}
+    <h2>3D 関節角度の要約</h2><table><tr><th>関節</th><th>最大</th><th>最小</th><th>可動範囲</th></tr>${angRows}</table>
+    ${cmpHtml}
+    <p style="font-size:8pt;color:#64748b;margin-top:5mm">※ 本レポートは単眼カメラ動画からの AI 姿勢推定に基づく参考情報です。診断・治療方針は担当療法士・医師の臨床判断により決定してください。</p>
+    <div class="sign"><span>評価者: ____________________</span><span>確認者: ____________________</span></div>`;
+}
+
+$('#btnNew').onclick = () => {
+  if (A.result && !confirm('現在の解析結果を破棄して新規作成しますか？')) return;
+  pause();
+  for (const c of [A, B]) { c.video.removeAttribute('src'); c.video.load(); c.reset(); c.drawings = []; c.stage.classList.add('empty'); $('.fname', c.side).textContent = ''; $('.analyze', c.side).disabled = true; $('.progress', c.side).classList.add('hidden'); c.render(); }
+  $('#panelB').classList.add('hidden'); $('#vrow').classList.remove('compare');
+  setPatient({ date: new Date().toISOString().slice(0, 10) });
+  enablePlayback(); renderAll(); updateTimeUI();
+};
+
+window.addEventListener('resize', () => { A.layout(); B.layout(); });
+enablePlayback(); renderAll();
+// 起動時に AI モデルを先読み
+initPose().catch((e) => console.warn('preload failed', e));
+
+// テスト用フック
+window.__app = { A, B, runAnalysis, computeResults, buildReport };
