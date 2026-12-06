@@ -2,7 +2,14 @@
 export class PersonTracker {
   constructor(aspect) { this.aspect = aspect; this.state = null; this.lost = 0; }
   key(box) { return { cx: box.cx * this.aspect, cy: box.cy, size: Math.max(box.w * this.aspect, box.h, 0.02) }; }
-  init(box) { this.state = this.key(box); this.lost = 0; }
+  init(box) { this.state = this.key(box); this.lost = 0; this.box = { ...box }; }
+  /** 次のフレームで探す範囲（見失っている間は少しずつ広げる） */
+  searchBox() {
+    if (!this.box) return null;
+    const g = 1 + Math.min(1.2, this.lost * 0.08);
+    const cx = (this.box.x0 + this.box.x1) / 2, cy = (this.box.y0 + this.box.y1) / 2, hw = ((this.box.x1 - this.box.x0) / 2) * g, hh = ((this.box.y1 - this.box.y0) / 2) * g;
+    return { x0: cx - hw, y0: cy - hh, x1: cx + hw, y1: cy + hh };
+  }
   /** 候補の中から追跡中の人物を選ぶ（見つからなければ null） */
   pick(poses) {
     if (!this.state) return null;
@@ -19,6 +26,7 @@ export class PersonTracker {
       const a = 0.6;
       this.state = { cx: this.state.cx * (1 - a) + best.k.cx * a, cy: this.state.cy * (1 - a) + best.k.cy * a, size: this.state.size * (1 - a) + best.k.size * a };
       this.lost = 0;
+      const b = best.p.box; this.box = { x0: b.x0, y0: b.y0, x1: b.x1, y1: b.y1 };
       return best.p;
     }
     this.lost++;

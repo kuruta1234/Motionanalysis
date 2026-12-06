@@ -215,3 +215,7 @@ table.mt td.v { font-weight: 600; font-variant-numeric: tabular-nums; }
 .stage canvas.overlay.edit { pointer-events: auto; }
 .edit-banner { background: rgba(120,53,15,.9); }
 .edit-banner button.primary { background: #f59e0b; border-color: #f59e0b; color: #111827; font-weight: 700; }
+.selrow { display: grid; grid-template-columns: 1fr auto; gap: 6px; margin-top: 8px; }
+.selrow button { padding: 8px 10px; }
+.pick-banner button.primary { background: #0d9488; border-color: #0d9488; }
+.brand .logo { border-radius: 8px; display: block; }

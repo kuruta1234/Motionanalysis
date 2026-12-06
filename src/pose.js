@@ -44,7 +44,7 @@ async function create(factory, model, opts) {
 export async function initPose() {
   if (landmarker) return delegateUsed;
   const r = await create(PoseLandmarker, 'pose_landmarker_full.task', {
-    numPoses: MAX_POSES, minPoseDetectionConfidence: 0.5, minPosePresenceConfidence: 0.5, minTrackingConfidence: 0.5,
+    numPoses: MAX_POSES, minPoseDetectionConfidence: 0.3, minPosePresenceConfidence: 0.3, minTrackingConfidence: 0.4,
   });
   landmarker = r.inst; delegateUsed = r.delegate;
   return delegateUsed;
@@ -72,6 +72,34 @@ export function detectAll(source, tsMs) {
     p.box = poseBox(p.lm);
     return p;
   });
+}
+
+// 範囲を切り出して拡大してから推定する（小さく映った人・介助者と近い人でも検出しやすくする）
+const CROP = 512;
+let cropCanvas = null;
+/** box（正規化座標）の周辺を切り出して骨格を推定し、元の画像座標に戻す */
+export function detectInRegion(source, tsMs, box, W, H, margin = 1.35) {
+  if (!cropCanvas) { cropCanvas = document.createElement('canvas'); cropCanvas.width = cropCanvas.height = CROP; }
+  const cx = ((box.x0 + box.x1) / 2) * W, cy = ((box.y0 + box.y1) / 2) * H;
+  const side = Math.max((box.x1 - box.x0) * W, (box.y1 - box.y0) * H, 48) * margin;
+  const sx = cx - side / 2, sy = cy - side / 2;
+  const ctx = cropCanvas.getContext('2d');
+  ctx.fillStyle = '#000'; ctx.fillRect(0, 0, CROP, CROP);
+  // 画面外にはみ出す部分は黒で埋める
+  const ix0 = Math.max(0, sx), iy0 = Math.max(0, sy), ix1 = Math.min(W, sx + side), iy1 = Math.min(H, sy + side);
+  if (ix1 - ix0 < 2 || iy1 - iy0 < 2) return [];
+  const k = CROP / side;
+  ctx.drawImage(source, ix0, iy0, ix1 - ix0, iy1 - iy0, (ix0 - sx) * k, (iy0 - sy) * k, (ix1 - ix0) * k, (iy1 - iy0) * k);
+  const r = landmarker.detectForVideo(cropCanvas, stamp('pose', tsMs));
+  return (r?.landmarks || []).map((lm, j) => {
+    const w = r.worldLandmarks?.[j];
+    const p = {
+      lm: lm.map((q) => ({ x: r4((sx + q.x * side) / W), y: r4((sy + q.y * side) / H), z: r4((q.z * side) / W), visibility: r4(q.visibility ?? 1) })),
+      world: w ? w.map((q) => ({ x: r4(q.x), y: r4(q.y), z: r4(q.z) })) : null,
+    };
+    p.box = poseBox(p.lm);
+    return p;
+  }).filter((p) => p.box);
 }
 
 /** 両手の 21 点（画像正規化座標・3D）。[{ lm, world, label('L'|'R'), score }] */

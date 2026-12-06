@@ -1,5 +1,5 @@
 // アプリ本体（UI・再生・解析フロー・結果表示・レポート）
-import { initPose, initHands, detectAll, detectHands, drawSkeleton, drawHand, beginSequence, MARKER_POINTS, MARKER_NAMES, LEFT, RIGHT, COLOR_L, COLOR_R } from './pose.js';
+import { initPose, initHands, detectAll, detectInRegion, detectHands, drawSkeleton, drawHand, beginSequence, MARKER_POINTS, MARKER_NAMES, LEFT, RIGHT, COLOR_L, COLOR_R } from './pose.js';
 import { applyEdits, setKey, deltaAt, editStats, toggleSwap } from './editor.js';
 import { PersonTracker, assignHands } from './tracker.js';
 import { CHANGELOG } from './changelog.js';
@@ -86,7 +86,7 @@ class Clip {
     $('.tStart', this.side).value = 0;
     $('.tEnd', this.side).value = this.video.duration.toFixed(1);
     $('.analyze', this.side).disabled = false;
-    $('.selPerson', this.side).disabled = false;
+    $('.selPerson', this.side).disabled = false; $('.selRegion', this.side).disabled = false;
     this.layout(); this.render();
   }
 
@@ -153,10 +153,10 @@ class Clip {
     // 骨格推定前: 選択した人物を表示
     if (!this.frames && this.sel && Math.abs(this.time - this.sel.t) < 0.2) {
       const b = this.sel.box, pad = 0.02;
-      drawSkeleton(ctx, this.sel.lm, w, h, { color: '#22d3ee', scale: 0.8 });
+      if (this.sel.lm) drawSkeleton(ctx, this.sel.lm, w, h, { color: '#22d3ee', scale: 0.8 });
       ctx.strokeStyle = '#22d3ee'; ctx.lineWidth = 2; ctx.setLineDash([6, 4]); ctx.strokeRect((b.x0 - pad) * w, (b.y0 - pad) * h, (b.w + pad * 2) * w, (b.h + pad * 2) * h); ctx.setLineDash([]);
       const lx = Math.min(w - 70, Math.max(0, (b.x0 - pad) * w)), ly = Math.max(0, (b.y0 - pad) * h - 22);
-      ctx.fillStyle = '#22d3ee'; ctx.fillRect(lx, ly, 68, 20); ctx.fillStyle = '#0f172a'; ctx.font = '700 12px -apple-system, sans-serif'; ctx.fillText('解析対象', lx + 9, ly + 14);
+      ctx.fillStyle = '#22d3ee'; ctx.fillRect(lx, ly, 68, 20); ctx.fillStyle = '#0f172a'; ctx.font = '700 12px -apple-system, sans-serif'; ctx.fillText(this.sel.lm ? '解析対象' : '指定範囲', lx + 9, ly + 14);
     }
     drawMeasurements(ctx, this, w, h);
   }
@@ -164,6 +164,7 @@ class Clip {
   syncControls() {
     $('.analyze', this.side).disabled = !this.hasVideo;
     $('.selPerson', this.side).disabled = !this.hasVideo;
+    $('.selRegion', this.side).disabled = !this.hasVideo;
   }
 }
 
@@ -379,6 +380,7 @@ for (const c of [A, B]) {
   $('.setEnd', c.side).onclick = () => { $('.tEnd', c.side).value = c.time.toFixed(2); };
   $('.analyze', c.side).onclick = () => runAnalysis(c);
   $('.selPerson', c.side).onclick = () => selectPersonUI(c, c.time);
+  $('.selRegion', c.side).onclick = () => selectPersonUI(c, c.time, { manual: true });
   $('.proceed', c.side).onclick = () => proceed(c);
   $('.reEdit', c.side).onclick = () => enterEdit(c);
   $('.swapLR', c.side).onclick = () => {
@@ -433,6 +435,51 @@ function seekTo(video, t) {
 }
 
 const PERSON_COLORS = ['#22d3ee', '#f472b6', '#a3e635', '#facc15'];
+const mkBox = (x0, y0, x1, y1) => {
+  [x0, x1] = [Math.max(0, Math.min(x0, x1)), Math.min(1, Math.max(x0, x1))]; [y0, y1] = [Math.max(0, Math.min(y0, y1)), Math.min(1, Math.max(y0, y1))];
+  return { x0, y0, x1, y1, cx: (x0 + x1) / 2, cy: (y0 + y1) / 2, w: x1 - x0, h: y1 - y0 };
+};
+const overlap = (a, b) => { const w = Math.min(a.x1, b.x1) - Math.max(a.x0, b.x0), h = Math.min(a.y1, b.y1) - Math.max(a.y0, b.y0); return w > 0 && h > 0 ? (w * h) / ((a.x1 - a.x0) * (a.y1 - a.y0) || 1) : 0; };
+/** 解析する人物をドラッグで囲んで指定する（正規化座標の矩形を返す） */
+function drawRegion(c, message) {
+  return new Promise((resolve) => {
+    c.layout();
+    const ctx = c.canvas.getContext('2d'); const w = c.dispW, h = c.dispH; const dpr = window.devicePixelRatio || 1;
+    let st = null, cur = null;
+    const pos = (e) => { const r = c.canvas.getBoundingClientRect(); return { x: Math.max(0, Math.min(1, (e.clientX - r.left) / r.width)), y: Math.max(0, Math.min(1, (e.clientY - r.top) / r.height)) }; };
+    const draw = () => {
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, w, h);
+      ctx.fillStyle = 'rgba(2,6,23,.45)'; ctx.fillRect(0, 0, w, h);
+      if (st && cur) {
+        const x = Math.min(st.x, cur.x) * w, y = Math.min(st.y, cur.y) * h, bw = Math.abs(cur.x - st.x) * w, bh = Math.abs(cur.y - st.y) * h;
+        ctx.clearRect(x, y, bw, bh);
+        ctx.strokeStyle = '#22d3ee'; ctx.lineWidth = 2.5; ctx.setLineDash([7, 5]); ctx.strokeRect(x, y, bw, bh); ctx.setLineDash([]);
+        for (const [px, py] of [[x, y], [x + bw, y], [x, y + bh], [x + bw, y + bh]]) { ctx.fillStyle = '#22d3ee'; ctx.fillRect(px - 4, py - 4, 8, 8); }
+      } else {
+        ctx.fillStyle = '#e2e8f0'; ctx.font = '600 14px -apple-system, sans-serif'; ctx.textAlign = 'center';
+        ctx.fillText('解析する人物（頭からつま先まで）をドラッグで囲んでください', w / 2, h / 2); ctx.textAlign = 'start';
+      }
+    };
+    const banner = document.createElement('div'); banner.className = 'pick-banner';
+    banner.innerHTML = `<b>範囲を指定</b><span>${message}</span><button class="mini">キャンセル</button>`;
+    c.stage.appendChild(banner);
+    const prevPE = c.canvas.style.pointerEvents; c.canvas.style.pointerEvents = 'auto'; c.canvas.style.cursor = 'crosshair';
+    const onDown = (e) => { e.stopImmediatePropagation(); st = pos(e); cur = st; c.canvas.setPointerCapture(e.pointerId); draw(); };
+    const onMove = (e) => { if (!st) return; e.stopImmediatePropagation(); cur = pos(e); draw(); };
+    const onUp = (e) => {
+      if (!st) return; e.stopImmediatePropagation(); cur = pos(e);
+      if (Math.abs(cur.x - st.x) > 0.02 && Math.abs(cur.y - st.y) > 0.04) done(mkBox(st.x, st.y, cur.x, cur.y));
+      else { st = cur = null; draw(); }
+    };
+    const done = (v) => {
+      c.canvas.removeEventListener('pointerdown', onDown, true); c.canvas.removeEventListener('pointermove', onMove, true); c.canvas.removeEventListener('pointerup', onUp, true);
+      banner.remove(); c.canvas.style.pointerEvents = prevPE; c.canvas.style.cursor = ''; c.render(); resolve(v);
+    };
+    c.canvas.addEventListener('pointerdown', onDown, true); c.canvas.addEventListener('pointermove', onMove, true); c.canvas.addEventListener('pointerup', onUp, true);
+    banner.querySelector('button').onclick = () => done(null);
+    draw();
+  });
+}
 /** 複数人が映っている場合に、解析する人物をクリックで選ぶ */
 function choosePerson(c, poses) {
   return new Promise((resolve) => {
@@ -458,14 +505,15 @@ function choosePerson(c, poses) {
       return bi;
     };
     const banner = document.createElement('div'); banner.className = 'pick-banner';
-    banner.innerHTML = `<b>解析する人物をクリック</b><span>${poses.length} 人を検出。選ばなかった人物（介助者など）は解析から除外されます</span><button class="mini">キャンセル</button>`;
+    banner.innerHTML = `<b>解析する人物をクリック</b><span>${poses.length} 人を検出。目的の人物がいなければ「範囲を指定」</span><button class="mini primary manual">範囲を指定</button><button class="mini cancel">キャンセル</button>`;
     c.stage.appendChild(banner);
     const prevPE = c.canvas.style.pointerEvents; c.canvas.style.pointerEvents = 'auto'; c.canvas.style.cursor = 'pointer';
     const done = (v) => { c.canvas.removeEventListener('pointerdown', onDown, true); c.canvas.removeEventListener('pointermove', onMove); banner.remove(); c.canvas.style.pointerEvents = prevPE; c.canvas.style.cursor = ''; resolve(v); };
     const onMove = (e) => { const i = at(e); if (i !== hover) { hover = i; draw(); } };
     const onDown = (e) => { e.stopImmediatePropagation(); done(at(e)); };
     c.canvas.addEventListener('pointerdown', onDown, true); c.canvas.addEventListener('pointermove', onMove);
-    banner.querySelector('button').onclick = () => done(null);
+    banner.querySelector('.cancel').onclick = () => done(null);
+    banner.querySelector('.manual').onclick = () => done('manual');
     draw();
   });
 }
@@ -478,39 +526,64 @@ function updateSelInfo(c) {
   el.innerHTML = c.sel ? `<span class="ok">✓ 解析対象を選択済み</span>（${c.sel.t.toFixed(1)} 秒の時点）` : c.hasVideo ? '<span class="warn">解析する人物が未選択です</span>' : '';
 }
 
-/** 解析する人物を選ぶ（t 秒から人物が見つかるまで先へ探す）。'ok' | 'none' | 'cancel' */
-async function pickPerson(c, tStart, ptext) {
+/** 解析する人物を選ぶ。'ok' | 'none' | 'cancel'
+ *  自動: AI が画面内の人の体（頭・肩・腰・膝など）を検出し、候補をクリックで選ぶ
+ *  範囲指定: ドラッグで囲んだ範囲を拡大して検出（小さく映った人・介助者と重なる人向け） */
+async function pickPerson(c, tStart, ptext, { manual = false, allowNone = false } = {}) {
   ptext.textContent = 'AI モデルを準備中…';
   await initPose();
-  ptext.textContent = '人物を検出中…';
-  const v = c.video; const dur = v.duration || 0;
+  const v = c.video; const dur = v.duration || 0; const W = v.videoWidth, H = v.videoHeight;
   let t = clamp(tStart, 0, dur), poses = [];
-  for (let k = 0; k < 16 && t <= dur; k++, t += Math.max(0.5, dur / 40)) {
-    beginSequence(0); await seekTo(v, t);
-    poses = detectAll(v, 0);
-    if (poses.length) break;
+  if (!manual) {
+    ptext.textContent = '人物を検出中…';
+    for (let k = 0; k < 16 && t <= dur; k++, t += Math.max(0.5, dur / 40)) {
+      beginSequence(0); await seekTo(v, t);
+      poses = detectAll(v, 0);
+      if (poses.length) break;
+    }
+    if (!poses.length) { t = clamp(tStart, 0, dur); await seekTo(v, t); if (allowNone) return 'none'; }
   }
-  if (!poses.length) return 'none';
   if (c === master()) updateTimeUI();
-  ptext.textContent = `${poses.length} 人を検出しました。解析する人物をクリックしてください`;
-  const idx = await choosePerson(c, poses);
-  if (idx == null) return 'cancel';
-  c.sel = { t, box: poses[idx].box, lm: poses[idx].lm };
+  let choice = 'manual';
+  if (poses.length) {
+    ptext.textContent = `${poses.length} 人を検出しました。解析する人物をクリックしてください（いなければ「範囲を指定」）`;
+    choice = await choosePerson(c, poses);
+    if (choice == null) return 'cancel';
+  }
+  if (choice !== 'manual') {
+    c.sel = { t, box: poses[choice].box, lm: poses[choice].lm };
+  } else {
+    const msg = poses.length || manual ? '解析する人物をドラッグで囲んでください' : '人物を自動で検出できませんでした。解析する人物をドラッグで囲んでください';
+    ptext.textContent = msg;
+    const rect = await drawRegion(c, msg);
+    if (!rect) return 'cancel';
+    ptext.textContent = '指定した範囲で人物を検出中…';
+    let found = [];
+    for (const m of [1.25, 1.6, 1.05]) { beginSequence(0); found = detectInRegion(v, 0, rect, W, H, m); if (found.length) break; }
+    const best = found.map((p) => ({ p, o: overlap(p.box, rect) })).sort((x, y) => y.o - x.o)[0];
+    if (best && best.o > 0.3) {
+      c.sel = { t, box: best.p.box, lm: best.p.lm, manual: true };
+      toast('指定した範囲で人物を検出しました');
+    } else {
+      c.sel = { t, box: rect, lm: null, manual: true };
+      toast('範囲内では骨格を検出できませんでした。この範囲を手がかりに追跡します（明るさ・映り方によっては推定できないことがあります）', 6000);
+    }
+  }
   updateSelInfo(c); c.render();
   return 'ok';
 }
 
-async function selectPersonUI(c, t) {
+async function selectPersonUI(c, t, opts = {}) {
   if (busy || !c.hasVideo) return 'busy';
   busy = true; pause();
   const prog = $('.progress', c.side), bar = $('.bar', prog), ptext = $('.ptext', prog);
   prog.classList.remove('hidden'); bar.style.width = '0%';
   let r = 'error';
   try {
-    r = await pickPerson(c, t, ptext);
     const hands = ['desk', 'hand'].includes($('#mode').value);
+    r = await pickPerson(c, t, ptext, { ...opts, allowNone: hands && !opts.manual });
     ptext.textContent = r === 'ok' ? `人物を選択しました。解析区間を確認して「${$('.analyze', c.side).textContent}」を押してください`
-      : r === 'none' ? (hands ? '人物は検出されませんでした（手指のみで解析できます）' : '人物が見つかりませんでした。再生位置を変えて「① 解析する人物を選択」を押してください')
+      : r === 'none' ? '人物は検出されませんでした（手指のみで解析できます。人物も解析する場合は「範囲を指定」）'
         : '人物の選択をキャンセルしました';
     if (r === 'ok') toast('解析する人物を選択しました');
   } catch (e) { console.error(e); ptext.textContent = 'エラー: ' + e.message; }
@@ -539,7 +612,7 @@ async function runAnalysis(c) {
   busy = true; pause();
   const prog = $('.progress', c.side), bar = $('.bar', prog), ptext = $('.ptext', prog);
   prog.classList.remove('hidden');
-  const btns = $$('.analyze, .selPerson'); btns.forEach((b) => (b.disabled = true));
+  const btns = $$('.analyze, .selPerson, .selRegion'); btns.forEach((b) => (b.disabled = true));
   try {
     ptext.textContent = 'AI モデルを準備中…'; bar.style.width = '2%';
     const delegate = await initPose();
@@ -556,14 +629,18 @@ async function runAnalysis(c) {
     let done = 0;
     const runPass = async (order) => {
       const tracker = new PersonTracker(W / H);
-      if (c.sel) tracker.init(c.sel.box);
+      if (c.sel) { tracker.init(c.sel.box); if (!c.sel.lm) tracker.lost = 4; }
       beginSequence(0);
       let clock = 0;
       for (const k of order) {
         const t = times[k];
         await seekTo(v, t); clock += 1000 / fps;
-        const all = detectAll(v, clock);
-        const r = c.sel ? tracker.pick(all) : null;
+        let r = null;
+        if (c.sel) {
+          const sb = tracker.searchBox();
+          r = tracker.pick(detectInRegion(v, clock, sb, W, H));
+          if (!r) { tracker.lost--; r = tracker.pick(detectAll(v, clock)); }
+        }
         const hands = needHands ? assignHands(detectHands(v, clock), r?.lm, W, H) : null;
         frames[k] = { t, lm: r?.lm || null, world: r?.world || null, ...(needHands ? { hands } : {}) };
         done++;
@@ -1036,7 +1113,7 @@ function buildReport() {
 $('#btnNew').onclick = () => {
   if (A.result && !confirm('現在の解析結果を破棄して新規作成しますか？')) return;
   pause();
-  for (const c of [A, B]) { exitEdit(c); c.video.removeAttribute('src'); c.video.load(); c.reset(); c.drawings = []; c.stage.classList.add('empty'); $('.fname', c.side).textContent = ''; $('.analyze', c.side).disabled = true; $('.selPerson', c.side).disabled = true; $('.progress', c.side).classList.add('hidden'); c.render(); }
+  for (const c of [A, B]) { exitEdit(c); c.video.removeAttribute('src'); c.video.load(); c.reset(); c.drawings = []; c.stage.classList.add('empty'); $('.fname', c.side).textContent = ''; $('.analyze', c.side).disabled = true; $('.selPerson', c.side).disabled = true; $('.selRegion', c.side).disabled = true; $('.progress', c.side).classList.add('hidden'); c.render(); }
   $('#panelB').classList.add('hidden'); $('#vrow').classList.remove('compare');
   setPatient({ date: new Date().toISOString().slice(0, 10) });
   enablePlayback(); renderAll(); updateTimeUI();
