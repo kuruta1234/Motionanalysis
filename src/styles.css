@@ -202,3 +202,16 @@ table.mt td.v { font-weight: 600; font-variant-numeric: tabular-nums; }
 .modal-card h4 { margin: 14px 0 4px; }
 .modal-card ul { margin: 0; padding-left: 20px; line-height: 1.7; font-size: 13px; }
 @media print { .modal, .pick-banner { display: none !important; } }
+
+/* v1.2 追加 */
+.selInfo { margin: 4px 0 6px; min-height: 1em; }
+.selInfo .ok { color: #0f766e; font-weight: 700; }
+.selInfo .warn { color: #b45309; font-weight: 700; }
+.editbox { margin-top: 10px; padding: 10px; border: 1px solid #fde68a; background: #fffbeb; border-radius: 10px; }
+.editbox h4 { margin: 0 0 4px; font-size: 13px; color: #b45309; }
+.editbox p { margin: 0 0 6px; line-height: 1.55; }
+.editbox label { font-size: 12px; }
+.btnrow { display: flex; gap: 4px; flex-wrap: wrap; margin: 6px 0 2px; }
+.stage canvas.overlay.edit { pointer-events: auto; }
+.edit-banner { background: rgba(120,53,15,.9); }
+.edit-banner button.primary { background: #f59e0b; border-color: #f59e0b; color: #111827; font-weight: 700; }

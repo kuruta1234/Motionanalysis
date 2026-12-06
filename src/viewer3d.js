@@ -1,9 +1,8 @@
 // 3D 骨格ビューア（Canvas 2D による 3D 投影。ドラッグで回転、ホイールで拡大）
 // 表示スタイル: line（線）/ bone（骨格模型）/ body（人体モデル）
-import { CONNECTIONS, HAND_CONNECTIONS, COLOR_L, COLOR_R } from './pose.js';
+import { CONNECTIONS, HAND_CONNECTIONS, COLOR_L, COLOR_R, LEFT, RIGHT, MARKER_POINTS } from './pose.js';
+import { drawBoneModel, drawCheckerBackground, longBone, bonePalette } from './bones3d.js';
 
-const LEFT = new Set([7, 11, 13, 15, 23, 25, 27, 29, 31]);
-const RIGHT = new Set([8, 12, 14, 16, 24, 26, 28, 30, 32]);
 
 // ベクトル演算（world 座標: m）
 const add = (a, b) => ({ x: a.x + b.x, y: a.y + b.y, z: a.z + b.z });
@@ -44,7 +43,7 @@ export class Viewer3D {
   }
 
   setView(name) {
-    const v = { front: [0, 0], side: [-Math.PI / 2, 0], top: [0, 1.45], back: [Math.PI, 0], iso: [-0.6, 0.2] }[name];
+    const v = { front: [0, 0.16], side: [-Math.PI / 2, 0.16], top: [0, 1.45], back: [Math.PI, 0.16], iso: [-0.6, 0.2] }[name];
     if (v) { [this.yaw, this.pitch] = v; this.draw(); }
   }
   setStyle(s) { this.style = s; this.draw(); }
@@ -80,7 +79,7 @@ export class Viewer3D {
       if (!sk.world) continue;
       ctx.globalAlpha = sk.alpha ?? 1;
       if (this.style === 'body') this.drawBody(ctx, sk, floorY);
-      else if (this.style === 'bone') this.drawBones(ctx, sk);
+      else if (this.style === 'bone') drawBoneModel(this, ctx, { ...sk, handPts: this.handPoints(sk) });
       else this.drawLines(ctx, sk);
       ctx.globalAlpha = 1;
     }
@@ -111,6 +110,7 @@ export class Viewer3D {
       }
       return;
     }
+    if (this.style === 'bone') { drawCheckerBackground(this, ctx, w, h, floorY); return; }
     const g = ctx.createLinearGradient(0, 0, 0, h);
     if (this.style === 'bone') { g.addColorStop(0, '#1e293b'); g.addColorStop(1, '#0f172a'); } else { g.addColorStop(0, '#111a2e'); g.addColorStop(1, '#0b1220'); }
     ctx.fillStyle = g; ctx.fillRect(0, 0, w, h);
@@ -150,7 +150,7 @@ export class Viewer3D {
       for (const [a, b] of HAND_CONNECTIONS) {
         const z = (this.project(pts[a]).Z + this.project(pts[b]).Z) / 2;
         if (this.style === 'body') items.push({ z, fn: () => this.capsule(ctx, pts[a], pts[b], 0.045, 0.04, null) });
-        else if (this.style === 'bone') items.push({ z, fn: () => this.boneGlyph(ctx, pts[a], pts[b], 0.018, '#efe7d4', '#8a7b5f') });
+        else if (this.style === 'bone') items.push({ z, fn: () => longBone(this, ctx, pts[a], pts[b], 0.02, bonePalette(null), 0.6, 0.6) });
         else items.push({ z, fn: () => { const P = this.project(pts[a]), Q = this.project(pts[b]); ctx.strokeStyle = col; ctx.lineWidth = 4; ctx.lineCap = 'round'; ctx.beginPath(); ctx.moveTo(P.X, P.Y); ctx.lineTo(Q.X, Q.Y); ctx.stroke(); } });
       }
       if (this.style === 'line') pts.forEach((p) => items.push({ z: this.project(p).Z, fn: () => { const q = this.project(p); ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(q.X, q.Y, 3.5, 0, Math.PI * 2); ctx.fill(); } }));
@@ -171,97 +171,15 @@ export class Viewer3D {
       ctx.beginPath(); ctx.moveTo(pts[a].X, pts[a].Y); ctx.lineTo(pts[b].X, pts[b].Y); ctx.stroke();
     }
     pts.forEach((p, i) => {
-      if ((i > 0 && i < 7) || (i > 8 && i < 11) || (i >= 15 && i <= 22)) return;
+      if (!MARKER_POINTS.has(i)) return;
       ctx.fillStyle = sk.color || (LEFT.has(i) ? COLOR_L : RIGHT.has(i) ? COLOR_R : '#e2e8f0');
-      ctx.beginPath(); ctx.arc(p.X, p.Y, 3.5, 0, Math.PI * 2); ctx.fill();
+      ctx.beginPath(); ctx.arc(p.X, p.Y, i <= 10 ? 2.6 : 3.5, 0, Math.PI * 2); ctx.fill();
     });
     for (const hd of this.handPoints(sk)) {
       const hp = hd.pts.map((p) => this.project(p));
       ctx.strokeStyle = sk.color || (hd.side === 'L' ? '#93c5fd' : '#fdba74'); ctx.lineWidth = 2;
       for (const [a, b] of HAND_CONNECTIONS) { ctx.beginPath(); ctx.moveTo(hp[a].X, hp[a].Y); ctx.lineTo(hp[b].X, hp[b].Y); ctx.stroke(); }
     }
-  }
-
-  // ───── 骨格模型
-  drawBones(ctx, sk) {
-    const W = sk.world;
-    const items = [];
-    const ivory = sk.color ? sk.color : '#efe7d4';
-    const edge = sk.color ? 'rgba(0,0,0,.35)' : '#8a7b5f';
-    const bone = (a, b, r) => items.push({ z: (this.project(a).Z + this.project(b).Z) / 2, fn: () => this.boneGlyph(ctx, a, b, r, ivory, edge) });
-    // 体幹の座標系
-    const hipM = mid(W[23], W[24]), shM = mid(W[11], W[12]);
-    const up = unit(sub(shM, hipM));
-    const lat = unit(sub(W[23], W[24]));
-    let fwd = unit(cross(up, lat));
-    if ((W[0].x - mid(W[7], W[8]).x) * fwd.x + (W[0].z - mid(W[7], W[8]).z) * fwd.z < 0) fwd = mul(fwd, -1);
-    const trunkLen = len(sub(shM, hipM));
-    // 四肢の骨
-    for (const [a, b, r] of [[11, 13, 0.016], [13, 15, 0.013], [12, 14, 0.016], [14, 16, 0.013], [23, 25, 0.022], [25, 27, 0.018], [24, 26, 0.022], [26, 28, 0.018], [29, 31, 0.012], [30, 32, 0.012], [27, 29, 0.012], [28, 30, 0.012]]) bone(W[a], W[b], r);
-    // 鎖骨
-    const neck = add(shM, mul(up, 0.03));
-    bone(W[11], neck, 0.01); bone(W[12], neck, 0.01);
-    // 脊柱（椎骨）
-    const head = mid(W[7], W[8]);
-    for (let k = 0; k <= 16; k++) {
-      const t = k / 16; const p = lerp(add(hipM, mul(up, 0.04)), lerp(neck, head, 0.35), t);
-      const sp = add(p, mul(fwd, -0.03));
-      items.push({ z: this.project(sp).Z, fn: () => { const q = this.project(sp); ctx.fillStyle = ivory; ctx.strokeStyle = edge; ctx.lineWidth = 1; ctx.beginPath(); ctx.ellipse(q.X, q.Y, 0.016 * this.s, 0.011 * this.s, 0, 0, Math.PI * 2); ctx.fill(); ctx.stroke(); } });
-    }
-    // 肋骨（各レベルで楕円弧）
-    for (let k = 0; k < 7; k++) {
-      const t = 0.42 + k * 0.075;
-      const c = add(lerp(hipM, shM, t), mul(fwd, -0.01));
-      const rx = 0.13 - Math.abs(k - 3.5) * 0.007, rz = 0.09;
-      const ring = [];
-      for (let a = 0; a <= 24; a++) { const th = (a / 24) * Math.PI * 2; ring.push(add(add(c, mul(lat, Math.cos(th) * rx)), add(mul(fwd, Math.sin(th) * rz), mul(up, -Math.abs(Math.sin(th)) * 0.02)))); }
-      items.push({ z: this.project(c).Z, fn: () => { ctx.strokeStyle = ivory; ctx.lineWidth = Math.max(1.5, 0.012 * this.s); ctx.beginPath(); ring.forEach((p, i) => { const q = this.project(p); i ? ctx.lineTo(q.X, q.Y) : ctx.moveTo(q.X, q.Y); }); ctx.stroke(); } });
-    }
-    // 骨盤（腸骨翼）
-    for (const [hipIdx, sgn] of [[23, 1], [24, -1]]) {
-      const c = add(add(W[hipIdx], mul(up, 0.07)), mul(lat, sgn * 0.02));
-      const ring = [];
-      for (let a = 0; a <= 20; a++) { const th = (a / 20) * Math.PI * 2; ring.push(add(c, add(mul(lat, Math.cos(th) * 0.075), add(mul(fwd, Math.sin(th) * 0.04), mul(up, Math.sin(th) * 0.03))))); }
-      items.push({ z: this.project(c).Z, fn: () => { ctx.fillStyle = ivory; ctx.strokeStyle = edge; ctx.lineWidth = 1.2; ctx.beginPath(); ring.forEach((p, i) => { const q = this.project(p); i ? ctx.lineTo(q.X, q.Y) : ctx.moveTo(q.X, q.Y); }); ctx.closePath(); ctx.fill(); ctx.stroke(); } });
-    }
-    // 頭蓋骨
-    const skull = add(head, mul(up, 0.02));
-    items.push({ z: this.project(skull).Z, fn: () => {
-      const q = this.project(skull); const r = 0.1 * this.s;
-      ctx.fillStyle = ivory; ctx.strokeStyle = edge; ctx.lineWidth = 1.2;
-      ctx.beginPath(); ctx.arc(q.X, q.Y, r, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
-      const jaw = this.project(add(add(skull, mul(up, -0.085)), mul(fwd, 0.035)));
-      ctx.beginPath(); ctx.ellipse(jaw.X, jaw.Y, r * 0.55, r * 0.35, 0, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
-      // 眼窩
-      for (const sgn of [1, -1]) {
-        const e = this.project(add(add(skull, mul(fwd, 0.085)), add(mul(lat, sgn * 0.035), mul(up, -0.01))));
-        if (e.Z > q.Z) { ctx.fillStyle = '#3f3a30'; ctx.beginPath(); ctx.arc(e.X, e.Y, r * 0.18, 0, Math.PI * 2); ctx.fill(); ctx.fillStyle = ivory; }
-      }
-    } });
-    // 手（指骨）
-    for (const hd of this.handPoints(sk)) for (const [a, b] of HAND_CONNECTIONS) bone(hd.pts[a], hd.pts[b], 0.004);
-    void trunkLen;
-    items.sort((a, b) => a.z - b.z).forEach((it) => it.fn());
-  }
-
-  boneGlyph(ctx, a, b, r, fill, edge) {
-    const P = this.project(a), Q = this.project(b);
-    const dx = Q.X - P.X, dy = Q.Y - P.Y, L = Math.hypot(dx, dy) || 1;
-    const nx = -dy / L, ny = dx / L; const rs = Math.max(1.5, r * this.s);
-    ctx.fillStyle = fill; ctx.strokeStyle = edge; ctx.lineWidth = 1;
-    // 骨幹
-    ctx.beginPath();
-    ctx.moveTo(P.X + nx * rs, P.Y + ny * rs); ctx.lineTo(Q.X + nx * rs, Q.Y + ny * rs);
-    ctx.lineTo(Q.X - nx * rs, Q.Y - ny * rs); ctx.lineTo(P.X - nx * rs, P.Y - ny * rs); ctx.closePath(); ctx.fill(); ctx.stroke();
-    // 骨端（二つのこぶ）
-    for (const [E, dir] of [[P, 1], [Q, -1]]) {
-      for (const s of [1, -1]) {
-        ctx.beginPath(); ctx.arc(E.X + nx * rs * 0.9 * s + (dx / L) * rs * 0.4 * dir, E.Y + ny * rs * 0.9 * s + (dy / L) * rs * 0.4 * dir, rs * 1.05, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
-      }
-    }
-    // 継ぎ目を隠す
-    ctx.beginPath(); ctx.moveTo(P.X + (dx / L) * rs, P.Y + (dy / L) * rs); ctx.lineTo(Q.X - (dx / L) * rs, Q.Y - (dy / L) * rs);
-    ctx.strokeStyle = fill; ctx.lineWidth = rs * 1.6; ctx.stroke();
   }
 
   // ───── 人体モデル（白いマネキン）

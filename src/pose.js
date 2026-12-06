@@ -105,14 +105,20 @@ export const CONNECTIONS = [
   [11, 13], [13, 15], [12, 14], [14, 16],
   [23, 25], [25, 27], [27, 29], [29, 31], [27, 31],
   [24, 26], [26, 28], [28, 30], [30, 32], [28, 32],
-  [0, 7], [0, 8],
+  // 頭部（鼻・目・耳・口）
+  [0, 1], [1, 2], [2, 3], [3, 7], [0, 4], [4, 5], [5, 6], [6, 8], [9, 10],
 ];
 export const HAND_CONNECTIONS = [
   [0, 1], [1, 2], [2, 3], [3, 4], [0, 5], [5, 6], [6, 7], [7, 8], [5, 9], [9, 10], [10, 11], [11, 12],
   [9, 13], [13, 14], [14, 15], [15, 16], [13, 17], [0, 17], [17, 18], [18, 19], [19, 20],
 ];
-const LEFT = new Set([7, 11, 13, 15, 23, 25, 27, 29, 31]);
-const RIGHT = new Set([8, 12, 14, 16, 24, 26, 28, 30, 32]);
+export const LEFT = new Set([1, 2, 3, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31]);
+export const RIGHT = new Set([4, 5, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30, 32]);
+/** マーカーとして表示・修正できる点（頭部: 鼻・両目・両耳・口角、体幹・四肢） */
+export const MARKER_POINTS = new Set([0, 2, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32]);
+export const MARKER_NAMES = { 0: '鼻', 2: '左目', 5: '右目', 7: '左耳', 8: '右耳', 9: '口角（左）', 10: '口角（右）', 11: '左肩', 12: '右肩', 13: '左肘', 14: '右肘', 15: '左手首', 16: '右手首', 23: '左股関節', 24: '右股関節', 25: '左膝', 26: '右膝', 27: '左足首', 28: '右足首', 29: '左踵', 30: '右踵', 31: '左つま先', 32: '右つま先' };
+/** 左右の対応（左右入れ替え用） */
+export const LR_PAIRS = [[1, 4], [2, 5], [3, 6], [7, 8], [9, 10], [11, 12], [13, 14], [15, 16], [17, 18], [19, 20], [21, 22], [23, 24], [25, 26], [27, 28], [29, 30], [31, 32]];
 export const COLOR_L = '#2563eb';
 export const COLOR_R = '#e8590c';
 
@@ -125,18 +131,18 @@ export function drawSkeleton(ctx, lm, w, h, { scale = 1, color = null, alpha = 0
     const p = lm[a], q = lm[b];
     if (!p || !q || p.visibility < 0.3 || q.visibility < 0.3) continue;
     ctx.strokeStyle = color || (LEFT.has(a) && LEFT.has(b) ? COLOR_L : RIGHT.has(a) && RIGHT.has(b) ? COLOR_R : '#f8fafc');
-    ctx.lineWidth = 4 * scale;
+    ctx.lineWidth = (a <= 10 && b <= 10 ? 2 : 4) * scale;
     ctx.globalAlpha = alpha;
     ctx.beginPath(); ctx.moveTo(p.x * w, p.y * h); ctx.lineTo(q.x * w, q.y * h); ctx.stroke();
   }
   ctx.globalAlpha = 1;
   lm.forEach((p, i) => {
-    if ((i > 0 && i < 7) || (i > 8 && i < 11) || (i >= 17 && i <= 22)) return;
+    if (!MARKER_POINTS.has(i)) return;
     if (p.visibility < 0.3) return;
     ctx.fillStyle = color || (LEFT.has(i) ? COLOR_L : RIGHT.has(i) ? COLOR_R : '#f8fafc');
     ctx.strokeStyle = '#fff';
     ctx.lineWidth = 1.5 * scale;
-    ctx.beginPath(); ctx.arc(p.x * w, p.y * h, 4.5 * scale, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+    ctx.beginPath(); ctx.arc(p.x * w, p.y * h, (i <= 10 ? 3.2 : 4.5) * scale, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
   });
   ctx.restore();
 }
