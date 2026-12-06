@@ -1,6 +1,6 @@
 {
   "name": "rehab-motion-analysis",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "リハビリ専門職向け：動画からAIで3D骨格推定・関節角度計測・動作比較を行い、問題点・改善策・訓練プログラムを提案するデスクトップアプリ",
   "main": "main.js",
   "scripts": {
@@ -27,7 +27,7 @@
   "build": {
     "appId": "com.kuruta1234.rehabmotion",
     "productName": "リハ動作解析",
-    "artifactName": "RehabMotion-${version}-${arch}.${ext}",
+    "artifactName": "RehabMotion-v${version}-${arch}.${ext}",
     "directories": {
       "output": "dist",
       "buildResources": "build"

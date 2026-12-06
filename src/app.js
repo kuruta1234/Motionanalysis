@@ -1,5 +1,25 @@
 // アプリ本体（UI・再生・解析フロー・結果表示・レポート）
-import { initPose, detect, drawSkeleton, beginSequence } from './pose.js';
+import { initPose, initHands, detectAll, detectHands, drawSkeleton, drawHand, beginSequence } from './pose.js';
+import { PersonTracker, assignHands } from './tracker.js';
+import { CHANGELOG } from './changelog.js';
+import { VIEW_STYLES } from './viewer3d.js';
+
+// バージョン（package.json の version。表示は「大きな更新.小さな更新」）
+let APP_VERSION = CHANGELOG[0].version;
+fetch('../package.json').then((r) => r.json()).then((p) => { APP_VERSION = p.version.split('.').slice(0, 2).join('.'); showVersion(); }).catch(() => {});
+function showVersion() {
+  document.querySelectorAll('.app-ver').forEach((el) => (el.textContent = 'v' + APP_VERSION));
+  document.title = `リハ動作解析 v${APP_VERSION}`;
+}
+function showAbout() {
+  const d = document.createElement('div'); d.className = 'modal';
+  d.innerHTML = `<div class="modal-card"><h3>リハ動作解析 <span class="app-ver"></span></h3>
+    <p class="muted small">バージョン番号は「大きな更新.小さな更新」です（例: 1.5 → 小さな更新で 1.6、大きな更新で 2.0）。</p>
+    ${CHANGELOG.map((c) => `<h4>v${c.version} <span class="muted small">${c.date}</span></h4><ul>${c.items.map((i) => `<li>${i}</li>`).join('')}</ul>`).join('')}
+    <div style="text-align:right"><button class="primary">閉じる</button></div></div>`;
+  document.body.appendChild(d); showVersion();
+  d.onclick = (e) => { if (e.target === d || e.target.tagName === 'BUTTON') d.remove(); };
+}
 import { analyze, MODES } from './metrics.js';
 import { buildPlan } from './knowledge.js';
 import { drawChart, legendHtml } from './charts.js';
@@ -85,7 +105,7 @@ class Clip {
     return lo;
   }
 
-  render(liveLm = null) {
+  render(liveLm = null, liveHands = null) {
     const ctx = this.canvas.getContext('2d'); if (!this.dispW) return;
     const dpr = window.devicePixelRatio || 1;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -115,6 +135,8 @@ class Clip {
         ctx.stroke();
       }
     }
+    const handsNow = liveHands || (idx >= 0 ? this.frames[idx].hands : null);
+    if ($('#showSkel').checked && handsNow) handsNow.forEach((hd) => drawHand(ctx, hd, w, h, { scale: Math.max(0.7, Math.min(1.4, w / 600)) }));
     if ($('#showSkel').checked && lm) {
       drawSkeleton(ctx, lm, w, h, { scale: Math.max(0.6, Math.min(1.4, w / 700)) });
       if ($('#showAngles').checked && idx >= 0 && this.angles) drawAngleLabels(ctx, lm, this.angles, idx, w, h);
@@ -277,6 +299,14 @@ $('#btnStepF').onclick = () => stepFrame(1);
 $('#btnStepB').onclick = () => stepFrame(-1);
 for (const id of ['showSkel', 'showAngles', 'trail']) $('#' + id).addEventListener('change', () => { A.render(); B.render(); });
 $$('[data-view]').forEach((b) => (b.onclick = () => viewer.setView(b.dataset.view)));
+$$('[data-style]').forEach((b) => (b.onclick = () => {
+  viewer.setStyle(b.dataset.style);
+  $$('[data-style]').forEach((x) => x.classList.toggle('on', x === b));
+  try { localStorage.setItem('viewStyle', b.dataset.style); } catch {}
+}));
+{ const st = (() => { try { return localStorage.getItem('viewStyle'); } catch { return null; } })(); if (st && VIEW_STYLES[st]) $(`[data-style="${st}"]`)?.click(); }
+$('#verBadge').onclick = showAbout;
+showVersion();
 $$('#toolSeg button').forEach((b) => (b.onclick = () => {
   tool = tool === b.dataset.tool ? null : b.dataset.tool;
   $$('#toolSeg button').forEach((x) => x.classList.toggle('on', x.dataset.tool === tool));
@@ -301,14 +331,15 @@ function enablePlayback() {
 function update3D() {
   const sk = [];
   const iA = A.frameIndexAt(A.time);
-  if (iA >= 0 && A.frames[iA].world) sk.push({ world: A.frames[iA].world, label: compareActive() && B.frames ? 'A ' + (A.name || '') : '', color: compareActive() && B.frames ? COLOR_A : null });
+  if (iA >= 0 && !A.frames[iA].world && A.frames[iA].hands?.length) sk.push({ world: null, hands: A.frames[iA].hands });
+  if (iA >= 0 && A.frames[iA].world) sk.push({ world: A.frames[iA].world, hands: A.frames[iA].hands, label: compareActive() && B.frames ? 'A ' + (A.name || '') : '', color: compareActive() && B.frames ? COLOR_A : null });
   if (compareActive() && B.frames) {
     const iB = B.frameIndexAt(B.time);
-    if (iB >= 0 && B.frames[iB].world) sk.push({ world: B.frames[iB].world, color: COLOR_B, alpha: 0.85, label: 'B ' + $('#labelB').value });
+    if (iB >= 0 && B.frames[iB].world) sk.push({ world: B.frames[iB].world, hands: B.frames[iB].hands, color: COLOR_B, alpha: 0.85, label: 'B ' + $('#labelB').value });
   }
   // ライブ角度
   const live = $('#live');
-  const showLive = iA >= 0 && !!A.angles;
+  const showLive = iA >= 0 && !!A.angles && !!A.frames[iA].lm;
   viewer.centerX = showLive ? 0.36 : 0.5;
   viewer.set(sk);
   if (!showLive) { live.innerHTML = ''; live.style.display = 'none'; return; }
@@ -366,6 +397,44 @@ function seekTo(video, t) {
   });
 }
 
+const PERSON_COLORS = ['#22d3ee', '#f472b6', '#a3e635', '#facc15'];
+/** 複数人が映っている場合に、解析する人物をクリックで選ぶ */
+function choosePerson(c, poses) {
+  return new Promise((resolve) => {
+    c.layout();
+    const ctx = c.canvas.getContext('2d'); const w = c.dispW, h = c.dispH; const dpr = window.devicePixelRatio || 1;
+    let hover = -1;
+    const draw = () => {
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, w, h);
+      ctx.fillStyle = 'rgba(2,6,23,.35)'; ctx.fillRect(0, 0, w, h);
+      poses.forEach((p, i) => {
+        const b = p.box; const col = PERSON_COLORS[i % 4];
+        drawSkeleton(ctx, p.lm, w, h, { color: col, scale: 0.8, alpha: i === hover ? 1 : 0.8 });
+        ctx.strokeStyle = col; ctx.lineWidth = i === hover ? 4 : 2; ctx.setLineDash(i === hover ? [] : [6, 4]);
+        const pad = 0.02; ctx.strokeRect((b.x0 - pad) * w, (b.y0 - pad) * h, (b.w + pad * 2) * w, (b.h + pad * 2) * h); ctx.setLineDash([]);
+        const lx = Math.min(w - 74, Math.max(0, (b.x0 - pad) * w)), ly0 = (b.y0 - pad) * h - 26, ly = Math.max(28, ly0 < 0 ? (b.y0 - pad) * h + 2 : ly0);
+        ctx.fillStyle = col; ctx.fillRect(lx, ly, 72, 24); ctx.fillStyle = '#0f172a'; ctx.font = '700 13px -apple-system, sans-serif'; ctx.fillText(`人物 ${i + 1}`, lx + 10, ly + 17);
+      });
+    };
+    const at = (e) => {
+      const r = c.canvas.getBoundingClientRect(); const x = (e.clientX - r.left) / r.width, y = (e.clientY - r.top) / r.height;
+      let bi = -1, bd = Infinity;
+      poses.forEach((p, i) => { const b = p.box; const inside = x >= b.x0 - 0.03 && x <= b.x1 + 0.03 && y >= b.y0 - 0.03 && y <= b.y1 + 0.03; const d = Math.hypot(x - b.cx, y - b.cy) - (inside ? 10 : 0); if (d < bd) { bd = d; bi = i; } });
+      return bi;
+    };
+    const banner = document.createElement('div'); banner.className = 'pick-banner';
+    banner.innerHTML = `<b>解析する人物をクリック</b><span>他の人物（介助者など）は除外されます</span><button class="mini">キャンセル</button>`;
+    c.stage.appendChild(banner);
+    const prevPE = c.canvas.style.pointerEvents; c.canvas.style.pointerEvents = 'auto'; c.canvas.style.cursor = 'pointer';
+    const done = (v) => { c.canvas.removeEventListener('pointerdown', onDown, true); c.canvas.removeEventListener('pointermove', onMove); banner.remove(); c.canvas.style.pointerEvents = prevPE; c.canvas.style.cursor = ''; resolve(v); };
+    const onMove = (e) => { const i = at(e); if (i !== hover) { hover = i; draw(); } };
+    const onDown = (e) => { e.stopImmediatePropagation(); done(at(e)); };
+    c.canvas.addEventListener('pointerdown', onDown, true); c.canvas.addEventListener('pointermove', onMove);
+    banner.querySelector('button').onclick = () => done(null);
+    draw();
+  });
+}
+
 let busy = false;
 async function runAnalysis(c) {
   if (busy || !c.hasVideo) return;
@@ -376,10 +445,32 @@ async function runAnalysis(c) {
   try {
     ptext.textContent = 'AI モデルを準備中…'; bar.style.width = '2%';
     const delegate = await initPose();
+    const mode = $('#mode').value;
+    const needHands = mode === 'desk' || mode === 'hand';
+    if (needHands) { ptext.textContent = '手指の AI モデルを準備中…'; await initHands(); }
     const v = c.video; const dur = v.duration;
     let t0 = Math.max(0, +$('.tStart', c.side).value || 0);
     let t1 = Math.min(dur, +$('.tEnd', c.side).value || dur);
     if (t1 - t0 < 0.5) { t0 = 0; t1 = dur; }
+    const W = v.videoWidth, H = v.videoHeight;
+    // ── 解析する人物の選択
+    ptext.textContent = '人物を検出中…';
+    const tracker = new PersonTracker(W / H);
+    let tSel = t0, poses = [];
+    for (let k = 0; k < 12 && tSel < t1; k++, tSel += Math.max(0.5, (t1 - t0) / 12)) {
+      beginSequence(tSel * 1000);
+      await seekTo(v, tSel);
+      poses = detectAll(v, tSel * 1000);
+      if (poses.length) break;
+    }
+    if (poses.length > 1) {
+      ptext.textContent = `${poses.length} 人を検出しました。解析する人物をクリックしてください`;
+      const idx = await choosePerson(c, poses);
+      if (idx == null) throw new Error('人物の選択がキャンセルされました');
+      tracker.init(poses[idx].box);
+    } else if (poses.length === 1) tracker.init(poses[0].box);
+    else if (!needHands) throw new Error('人物を検出できませんでした。全身が映っているか、解析区間を確認してください');
+    if (poses.length && tSel > t0 + 0.01) t0 = tSel; // 人物が現れた時点から解析
     const span = t1 - t0;
     const fps = span <= 30 ? 30 : Math.max(10, Math.floor(1200 / span));
     const n = Math.floor(span * fps);
@@ -389,10 +480,12 @@ async function runAnalysis(c) {
     for (let k = 0; k < n; k++) {
       const t = t0 + k / fps;
       await seekTo(v, t);
-      const r = detect(v, t * 1000);
-      frames.push({ t, lm: r?.lm || null, world: r?.world || null });
+      const all = detectAll(v, t * 1000);
+      const r = tracker.state ? tracker.pick(all) : null;
+      const hands = needHands ? assignHands(detectHands(v, t * 1000), r?.lm, W, H) : null;
+      frames.push({ t, lm: r?.lm || null, world: r?.world || null, ...(needHands ? { hands } : {}) });
       if (k % 2 === 0) {
-        c.render(r?.lm);
+        c.render(r?.lm || null, hands);
         const el = (performance.now() - started) / 1000; const eta = (el / (k + 1)) * (n - k - 1);
         bar.style.width = `${((k + 1) / n) * 100}%`;
         ptext.textContent = `骨格を推定中 ${k + 1}/${n} フレーム（残り約 ${Math.ceil(eta)} 秒）`;
@@ -566,7 +659,7 @@ function renderCharts() {
   r.series.forEach((s) => chartBox(g1, s, tA));
   const h2 = document.createElement('h3'); h2.className = 'section'; h2.textContent = '3D 関節角度（全関節）' + (compareActive() && B.angles ? ' ― 実線: A ／ 破線: B（各解析開始からの時間）' : ''); el.appendChild(h2);
   const g2 = document.createElement('div'); g2.className = 'angle-grid'; el.appendChild(g2);
-  ANGLE_DEFS.forEach((d) => chartBox(g2, angleSeries(d), tA));
+  if (A.frames.some((f) => f.world)) ANGLE_DEFS.forEach((d) => chartBox(g2, angleSeries(d), tA)); else { h2.remove(); g2.remove(); }
   const p = document.createElement('p'); p.className = 'disclaimer'; p.textContent = 'グラフをクリックすると、その時点の動画へ移動します。3D 角度は単眼動画からの推定値で、カメラから遠い側やカメラ方向の動きは誤差が大きくなります。'; el.appendChild(p);
 }
 
@@ -654,7 +747,7 @@ async function saveText(name, content, ext) {
 }
 
 $('#btnSave').onclick = () => {
-  const data = { app: 'rehab-motion-analysis', version: 1, savedAt: new Date().toISOString(), patient: patient(), mode: $('#mode').value, labelB: $('#labelB').value, A: clipData(A), B: clipData(B) };
+  const data = { app: 'rehab-motion-analysis', version: 2, appVersion: APP_VERSION, savedAt: new Date().toISOString(), patient: patient(), mode: $('#mode').value, labelB: $('#labelB').value, A: clipData(A), B: clipData(B) };
   saveText(baseName() + '.json', JSON.stringify(data), 'json');
 };
 
@@ -728,7 +821,7 @@ function buildReport() {
   let cmpHtml = '';
   if (B.result && compareActive()) cmpHtml = `<h2>比較（B: ${esc($('#labelB').value)}）</h2>` + $('#tab-compare').innerHTML.replace(/class="disclaimer"[^>]*>[^<]*<\/p>/g, '>');
   $('#report').innerHTML = `
-    <h1>動作解析レポート</h1>
+    <h1>動作解析レポート <span style="font-size:9pt;color:#64748b;font-weight:400">リハ動作解析 v${APP_VERSION}</span></h1>
     <table class="meta"><tr><td>氏名/ID: <b>${esc(p.name || '—')}</b></td><td>評価日: ${esc(p.date || '—')}</td><td>年齢: ${esc(p.age || '—')}</td><td>性別: ${esc(p.sex || '—')}</td><td>身長: ${esc(p.height ? p.height + ' cm' : '—')}</td><td>患側: ${aff}</td></tr>
     <tr><td colspan="4">診断名・主訴: ${esc(p.dx || '—')}</td><td colspan="2">担当: ${esc(p.therapist || '—')}</td></tr>
     <tr><td colspan="6">解析課題: ${esc(MODE_LABEL[r.task] || r.task)} ／ 動画: ${esc(A.name)}（${A.start.toFixed(1)}〜${A.end.toFixed(1)} 秒, ${A.fps} fps 解析, 人物検出率 ${Math.round(r.quality.detectedRatio * 100)}%）</td></tr></table>

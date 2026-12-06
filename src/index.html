@@ -10,7 +10,7 @@
   <header class="topbar">
     <div class="brand">
       <svg viewBox="0 0 32 32" width="26" height="26" aria-hidden="true"><circle cx="16" cy="6" r="3.2" fill="currentColor"/><path d="M16 10v9m0 0-5 9m5-9 5 9M9 14l7-2 7 2" stroke="currentColor" stroke-width="2.6" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
-      <div><b>リハ動作解析</b><small>AI 3D骨格推定 ・ 関節角度 ・ 動作比較 ・ 問題点と訓練プログラム</small></div>
+      <div><b>リハ動作解析 <button id="verBadge" class="ver-badge app-ver" title="バージョン情報・更新履歴">v1.1</button></b><small>AI 3D骨格推定 ・ 関節角度 ・ 動作比較 ・ 問題点と訓練プログラム</small></div>
     </div>
     <div class="actions">
       <button id="btnNew" class="ghost">新規</button>
@@ -47,6 +47,10 @@
           <option value="balance">片脚立位（正面から撮影）</option>
           <option value="squat">スクワット（正面から撮影）</option>
           <option value="upper">上肢挙上（正面/側方から撮影）</option>
+          <optgroup label="上肢・手指">
+            <option value="desk">机上での物品操作・リーチ</option>
+            <option value="hand">手指の細かい動き</option>
+          </optgroup>
         </select>
         <p id="modeHint" class="hint"></p>
       </section>
@@ -108,7 +112,10 @@
             <div class="stage empty"><video playsinline muted preload="auto"></video><canvas class="overlay"></canvas><div class="placeholder">比較動画</div></div>
           </div>
           <div class="vpanel p3d">
-            <div class="vtitle">3D骨格
+            <div class="vtitle">3D
+              <span class="seg" title="表示スタイル">
+                <button data-style="line" class="mini on">線</button><button data-style="bone" class="mini">骨格</button><button data-style="body" class="mini">人体</button>
+              </span>
               <span class="seg">
                 <button data-view="front" class="mini">正面</button><button data-view="side" class="mini">側面</button><button data-view="top" class="mini">上面</button><button data-view="iso" class="mini">斜め</button>
               </span>

@@ -189,3 +189,16 @@ table.mt td.v { font-weight: 600; font-variant-numeric: tabular-nums; }
   .report .sign { margin-top: 8mm; display: flex; justify-content: flex-end; gap: 20mm; font-size: 9.5pt; }
   .report .pb { break-before: page; }
 }
+
+/* v1.1 追加 */
+.ver-badge { font-size: 10.5px; font-weight: 700; padding: 1px 7px; margin-left: 6px; border-radius: 999px; background: var(--accent-soft); color: var(--accent); border: 1px solid #b7e0da; vertical-align: 2px; -webkit-app-region: no-drag; }
+.vtitle .seg + .seg { margin-left: 6px; }
+.pick-banner { position: absolute; left: 0; right: 0; top: 0; background: rgba(15,23,42,.85); color: #fff; padding: 4px 8px; display: flex; gap: 8px; align-items: center; font-size: 12px; z-index: 5; white-space: nowrap; overflow: hidden; pointer-events: none; }
+.pick-banner span { color: #94a3b8; font-size: 11px; overflow: hidden; text-overflow: ellipsis; }
+.pick-banner button { pointer-events: auto; margin-left: auto; background: #334155; color: #fff; border-color: #475569; }
+.modal { position: fixed; inset: 0; background: rgba(15,23,42,.45); display: flex; align-items: center; justify-content: center; z-index: 100; }
+.modal-card { background: #fff; border-radius: 14px; padding: 20px 24px; width: min(620px, 90vw); max-height: 80vh; overflow-y: auto; box-shadow: 0 20px 60px rgba(0,0,0,.3); }
+.modal-card h3 { margin: 0 0 6px; color: var(--accent); }
+.modal-card h4 { margin: 14px 0 4px; }
+.modal-card ul { margin: 0; padding-left: 20px; line-height: 1.7; font-size: 13px; }
+@media print { .modal, .pick-banner { display: none !important; } }

@@ -1,4 +1,5 @@
 // 動作課題ごとの計測・問題点抽出
+import { analyzeDesk, analyzeHand } from './handmetrics.js';
 import {
   LM, SIDE, RAD, sub, mid, dist, angleBetween, jointAngle, mean, max, min, std, median, percentile,
   argmax, argmin, symmetryIndex, interpolate, smooth, derivative, findPeaks, fmt,
@@ -11,6 +12,8 @@ export const MODES = {
   balance: { label: '片脚立位（正面から撮影）', hint: '正面から全身を撮影。片脚立位を保持してください（左右とも行うと左右比較ができます）。' },
   squat: { label: 'スクワット（正面から撮影）', hint: '正面から全身を撮影。足を肩幅に開き、3〜5回スクワットを行ってください。' },
   upper: { label: '上肢挙上（正面/側方から撮影）', hint: '正面（外転）または側方（屈曲）から上半身全体を撮影。両上肢をゆっくり最大挙上してください。' },
+  desk: { label: '机上での物品操作・リーチ', hint: '机・上半身・両手が映るよう、正面または斜め前方から撮影。物品の移動（ブロック・コップ・ペグ等）やリーチ動作を数回行ってください。身長を入力すると cm 単位で表示します。' },
+  hand: { label: '手指の細かい動き', hint: '手全体が画面いっぱいに映るよう近くから撮影（手のひらをカメラへ）。グー・パーの反復、母指と示指のタッピング（速く大きく10回以上）、母指と各指の対立を行ってください。' },
 };
 
 const VIS = 0.3; // 可視性の閾値
@@ -801,10 +804,14 @@ export function analyze(frames, { W, H, fps, mode, heightCm, affected }) {
     case 'balance': r = analyzeBalance(D, ctx); break;
     case 'squat': r = analyzeSquat(D, ctx); break;
     case 'upper': r = analyzeUpper(D, ctx, view.view); break;
+    case 'desk': r = analyzeDesk(frames, { W, H, fps, heightCm, affected }); break;
+    case 'hand': r = analyzeHand(frames, { W, H, fps, affected }); break;
     default: throw new Error('unknown mode ' + mode);
   }
-  const quality = { detectedRatio: D.detectedRatio, frames: D.n, fps, view: view.view, viewRatio: view.ratio };
-  if (D.detectedRatio < 0.7) r.notes.unshift(`人物を検出できたフレームが ${Math.round(D.detectedRatio * 100)}% と少なく、結果の信頼性が低下しています。`);
+  const handRatio = frames.length ? frames.filter((f) => f.hands?.length).length / frames.length : 0;
+  const quality = { detectedRatio: task === 'hand' ? handRatio : D.detectedRatio, frames: D.n, fps, view: view.view, viewRatio: view.ratio, handRatio };
+  if (task === 'hand' || task === 'desk') { if (handRatio < 0.5 && task === 'hand') r.notes.unshift(`手を検出できたフレームが ${Math.round(handRatio * 100)}% と少なく、結果の信頼性が低下しています。`); }
+  else if (D.detectedRatio < 0.7) r.notes.unshift(`人物を検出できたフレームが ${Math.round(D.detectedRatio * 100)}% と少なく、結果の信頼性が低下しています。`);
   const expected = { gait_sagittal: 'sagittal', sts: 'sagittal', gait_frontal: 'frontal', balance: 'frontal', squat: 'frontal' }[task];
   if (expected && expected !== view.view) r.notes.unshift(`撮影方向が「${expected === 'frontal' ? '正面' : '側方'}」でない可能性があります（推定: ${view.view === 'frontal' ? '正面' : '側方'}）。解析課題の選択を確認してください。`);
   // 同一 ID・同側の重複を統合（重症度の高いものを残す）
