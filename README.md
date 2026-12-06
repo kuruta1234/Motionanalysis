@@ -91,7 +91,7 @@ npm install
 npm start
 ```
 
-DMG の作成は macOS 上で行います（GitHub Actions の `macos-14` ランナーで自動ビルドされます）。
+DMG の作成は macOS 上で行います（GitHub Actions の `macos-latest` ランナーで自動ビルドされます）。
 
 ```bash
 npm run dist:mac
