@@ -391,16 +391,18 @@ export function drawBoneModel(view, ctx, sk) {
 const HAND_BONES = [[0, 1], [1, 2], [2, 3], [3, 4], [0, 5], [5, 6], [6, 7], [7, 8], [0, 9], [9, 10], [10, 11], [11, 12], [0, 13], [13, 14], [14, 15], [15, 16], [0, 17], [17, 18], [18, 19], [19, 20]];
 
 /** 床（市松模様）と背景 */
-export function drawCheckerBackground(view, ctx, w, h, floorY) {
+export function drawCheckerBackground(view, ctx, w, h, floorY, off = { x: 0, z: 0 }) {
   const g = ctx.createLinearGradient(0, 0, 0, h);
   g.addColorStop(0, '#0b2530'); g.addColorStop(0.6, '#0a1d26'); g.addColorStop(1, '#06141a');
   ctx.fillStyle = g; ctx.fillRect(0, 0, w, h);
   const T = 0.3, N = 10;
+  // 床は人物の移動と逆向きに流す（人物は画面中央のまま、実際に進んでいるように見える）
+  const gx = Math.floor(off.x / T), gz = Math.floor(off.z / T), fx = off.x / T - gx, fz = off.z / T - gz;
   for (let i = -N; i < N; i++) for (let j = -N; j < N; j++) {
-    const c = [[i, j], [i + 1, j], [i + 1, j + 1], [i, j + 1]].map(([a, b]) => view.project({ x: a * T, y: floorY, z: b * T }));
-    const d = Math.hypot(i + 0.5, j + 0.5) / N;
+    const c = [[i, j], [i + 1, j], [i + 1, j + 1], [i, j + 1]].map(([a, b]) => view.project({ x: (a - fx) * T, y: floorY, z: (b - fz) * T }));
+    const d = Math.hypot(i + 0.5 - fx, j + 0.5 - fz) / N;
     const fade = clamp(1 - d, 0, 1);
-    ctx.fillStyle = (i + j) & 1 ? `rgba(54,122,140,${0.75 * fade})` : `rgba(22,62,76,${0.75 * fade})`;
+    ctx.fillStyle = (i + j + gx + gz) & 1 ? `rgba(54,122,140,${0.75 * fade})` : `rgba(22,62,76,${0.75 * fade})`;
     ctx.beginPath(); c.forEach((p, k) => (k ? ctx.lineTo(p.X, p.Y) : ctx.moveTo(p.X, p.Y))); ctx.closePath(); ctx.fill();
   }
 }

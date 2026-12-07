@@ -1,6 +1,6 @@
 {
   "name": "rehab-motion-analysis",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "description": "リハビリ専門職向け：動画からAIで3D骨格推定・関節角度計測・動作比較を行い、問題点・改善策・訓練プログラムを提案するデスクトップアプリ",
   "main": "main.js",
   "scripts": {

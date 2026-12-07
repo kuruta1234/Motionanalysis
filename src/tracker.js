@@ -2,12 +2,25 @@
 export class PersonTracker {
   constructor(aspect) { this.aspect = aspect; this.state = null; this.lost = 0; }
   key(box) { return { cx: box.cx * this.aspect, cy: box.cy, size: Math.max(box.w * this.aspect, box.h, 0.02) }; }
-  init(box) { this.state = this.key(box); this.lost = 0; this.box = { ...box }; }
+  init(box, lm = null) { this.state = this.key(box); this.lost = 0; this.box = { ...box }; this.lm = lm; }
+  /** 前フレームの骨格との関節位置の差（体の大きさで正規化） */
+  kpCost(lm) {
+    if (!this.lm) return null;
+    let s = 0, n = 0;
+    for (const i of [0, 11, 12, 23, 24, 25, 26, 27, 28]) {
+      const a = this.lm[i], b = lm[i];
+      if ((a.visibility ?? 1) < 0.3 || (b.visibility ?? 1) < 0.3) continue;
+      s += Math.hypot((a.x - b.x) * this.aspect, a.y - b.y); n++;
+    }
+    return n >= 3 ? s / n / this.state.size : null;
+  }
   /** 次のフレームで探す範囲（見失っている間は少しずつ広げる） */
   searchBox() {
     if (!this.box) return null;
     const g = 1 + Math.min(1.2, this.lost * 0.08);
-    const cx = (this.box.x0 + this.box.x1) / 2, cy = (this.box.y0 + this.box.y1) / 2, hw = ((this.box.x1 - this.box.x0) / 2) * g, hh = ((this.box.y1 - this.box.y0) / 2) * g;
+    const cx = (this.box.x0 + this.box.x1) / 2, cy = (this.box.y0 + this.box.y1) / 2;
+    const bw = this.box.x1 - this.box.x0, bh = this.box.y1 - this.box.y0;
+    const hw = (bw / 2) * 1.3 * g + bh * 0.04, hh = (bh / 2) * 1.15 * g;
     return { x0: cx - hw, y0: cy - hh, x1: cx + hw, y1: cy + hh };
   }
   /** 候補の中から追跡中の人物を選ぶ（見つからなければ null） */
@@ -18,15 +31,16 @@ export class PersonTracker {
       if (!p.box) continue;
       const k = this.key(p.box);
       const d = Math.hypot(k.cx - this.state.cx, k.cy - this.state.cy) / this.state.size;
-      const cost = d + 0.5 * Math.abs(Math.log(k.size / this.state.size));
+      const kc = this.kpCost(p.lm);
+      const cost = kc != null && this.lost < 3 ? kc : d + 0.5 * Math.abs(Math.log(k.size / this.state.size));
       if (cost < bc) { bc = cost; best = { p, k }; }
     }
-    const limit = 0.7 + Math.min(1.5, this.lost * 0.05);
+    const limit = 0.3 + Math.min(1.2, this.lost * 0.06);
     if (best && bc < limit) {
       const a = 0.6;
       this.state = { cx: this.state.cx * (1 - a) + best.k.cx * a, cy: this.state.cy * (1 - a) + best.k.cy * a, size: this.state.size * (1 - a) + best.k.size * a };
       this.lost = 0;
-      const b = best.p.box; this.box = { x0: b.x0, y0: b.y0, x1: b.x1, y1: b.y1 };
+      const b = best.p.box; this.box = { x0: b.x0, y0: b.y0, x1: b.x1, y1: b.y1 }; this.lm = best.p.lm;
       return best.p;
     }
     this.lost++;

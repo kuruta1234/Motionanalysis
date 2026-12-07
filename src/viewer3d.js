@@ -47,7 +47,12 @@ export class Viewer3D {
     if (v) { [this.yaw, this.pitch] = v; this.draw(); }
   }
   setStyle(s) { this.style = s; this.draw(); }
-  set(skeletons) { this.skeletons = skeletons; this.draw(); }
+  /** skeletons: [{ world, hands, color, alpha, label, lift, root, trail }]
+   *  lift: 骨盤の上下動（床を固定して骨格を上下させる）, root: 移動量 {x,z}（床を逆向きに流す）, trail: 骨盤の軌跡 */
+  set(skeletons) {
+    this.skeletons = skeletons.map((sk) => (sk.world && sk.lift ? { ...sk, world: sk.world.map((p) => ({ ...p, y: p.y + sk.lift })), hands: sk.hands } : sk));
+    this.draw();
+  }
 
   project(p) {
     // world: x 右, y 下, z カメラ側が負 → 表示座標（Z が大きいほど手前）
@@ -67,8 +72,10 @@ export class Viewer3D {
     this.s = (Math.min(w, h) / 2.3) * this.zoom; this.cx = w * this.centerX; this.cy = h * 0.5;
     const first = this.skeletons.find((k) => k.world);
     const handsOnly = !first && this.skeletons.find((k) => k.hands?.some((hd) => hd.world));
-    const floorY = first ? Math.max(...[27, 28, 29, 30, 31, 32].map((i) => first.world[i].y)) + 0.02 : 0.9;
+    const floorY = first ? (Number.isFinite(first.floorY) ? first.floorY : Math.max(...[27, 28, 29, 30, 31, 32].map((i) => first.world[i].y))) + 0.02 : 0.9;
+    this.off = first?.root || { x: 0, z: 0 };
     this.drawBackground(ctx, w, h, floorY);
+    if (first?.trail?.length > 1) this.drawTrail(ctx, first, floorY);
     if (handsOnly) { this.drawHandsOnly(ctx, handsOnly); return; }
     if (!first) {
       ctx.fillStyle = this.style === 'body' ? '#475569' : '#64748b'; ctx.font = '12px sans-serif'; ctx.textAlign = 'center';
@@ -108,21 +115,42 @@ export class Viewer3D {
         lg.addColorStop(0, '#d6d6d6'); lg.addColorStop(0.5, '#bdbdbd'); lg.addColorStop(1, '#9a9a9a');
         ctx.fillStyle = lg; ctx.fillRect(0, top, w, h - top);
       }
+      this.drawGrid(ctx, floorY, 0.5, 6, 'rgba(0,0,0,0.10)');
       return;
     }
-    if (this.style === 'bone') { drawCheckerBackground(this, ctx, w, h, floorY); return; }
+    if (this.style === 'bone') { drawCheckerBackground(this, ctx, w, h, floorY, this.off); return; }
     const g = ctx.createLinearGradient(0, 0, 0, h);
     if (this.style === 'bone') { g.addColorStop(0, '#1e293b'); g.addColorStop(1, '#0f172a'); } else { g.addColorStop(0, '#111a2e'); g.addColorStop(1, '#0b1220'); }
     ctx.fillStyle = g; ctx.fillRect(0, 0, w, h);
-    ctx.strokeStyle = 'rgba(148,163,184,0.18)'; ctx.lineWidth = 1;
-    for (let k = -5; k <= 5; k++) {
-      const a = this.project({ x: k * 0.2, y: floorY, z: -1 }), b = this.project({ x: k * 0.2, y: floorY, z: 1 });
-      const a2 = this.project({ x: -1, y: floorY, z: k * 0.2 }), b2 = this.project({ x: 1, y: floorY, z: k * 0.2 });
-      ctx.beginPath(); ctx.moveTo(a.X, a.Y); ctx.lineTo(b.X, b.Y); ctx.moveTo(a2.X, a2.Y); ctx.lineTo(b2.X, b2.Y); ctx.stroke();
-    }
+    this.drawGrid(ctx, floorY, 0.2, 6, 'rgba(148,163,184,0.18)');
     const o = this.project({ x: 0, y: floorY, z: -0.9 }), o2 = this.project({ x: 0, y: floorY, z: -1.25 });
     ctx.strokeStyle = 'rgba(148,163,184,.6)'; ctx.beginPath(); ctx.moveTo(o.X, o.Y); ctx.lineTo(o2.X, o2.Y); ctx.stroke();
     ctx.fillStyle = 'rgba(148,163,184,.8)'; ctx.font = '10px sans-serif'; ctx.fillText('カメラ', o2.X + 4, o2.Y);
+  }
+
+  /** 床の格子（移動量に合わせて流れる） */
+  drawGrid(ctx, floorY, T, N, color) {
+    const off = this.off || { x: 0, z: 0 };
+    const fx = off.x - Math.floor(off.x / T) * T, fz = off.z - Math.floor(off.z / T) * T, R = N * T;
+    ctx.strokeStyle = color; ctx.lineWidth = 1; ctx.beginPath();
+    for (let k = -N; k <= N + 1; k++) {
+      const x = k * T - fx, z = k * T - fz;
+      if (Math.abs(x) <= R) { const a = this.project({ x, y: floorY, z: -R }), b = this.project({ x, y: floorY, z: R }); ctx.moveTo(a.X, a.Y); ctx.lineTo(b.X, b.Y); }
+      if (Math.abs(z) <= R) { const a = this.project({ x: -R, y: floorY, z }), b = this.project({ x: R, y: floorY, z }); ctx.moveTo(a.X, a.Y); ctx.lineTo(b.X, b.Y); }
+    }
+    ctx.stroke();
+  }
+
+  /** 骨盤の軌跡（床の上に表示） */
+  drawTrail(ctx, sk, floorY) {
+    const r = sk.root;
+    const pts = sk.trail.map((t) => this.project({ x: t.x - r.x, y: floorY, z: t.z - r.z }));
+    ctx.save(); ctx.lineWidth = 2.5; ctx.lineCap = 'round';
+    for (let i = 1; i < pts.length; i++) {
+      ctx.strokeStyle = `rgba(251,146,60,${(0.15 + 0.6 * (i / pts.length)).toFixed(3)})`;
+      ctx.beginPath(); ctx.moveTo(pts[i - 1].X, pts[i - 1].Y); ctx.lineTo(pts[i].X, pts[i].Y); ctx.stroke();
+    }
+    ctx.restore();
   }
 
   /** 手の 3D 座標を前腕の手関節位置に合わせる */

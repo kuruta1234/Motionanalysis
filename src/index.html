@@ -10,7 +10,7 @@
   <header class="topbar">
     <div class="brand">
       <img src="../assets/icon.png" width="34" height="34" alt="" class="logo" />
-      <div><b>リハ動作解析 <button id="verBadge" class="ver-badge app-ver" title="バージョン情報・更新履歴">v1.3</button></b><small>AI 3D骨格推定 ・ 関節角度 ・ 動作比較 ・ 問題点と訓練プログラム</small></div>
+      <div><b>リハ動作解析 <button id="verBadge" class="ver-badge app-ver" title="バージョン情報・更新履歴">v1.4</button></b><small>AI 3D骨格推定 ・ 関節角度 ・ 動作比較 ・ 問題点と訓練プログラム</small></div>
     </div>
     <div class="actions">
       <button id="btnNew" class="ghost">新規</button>
@@ -52,6 +52,7 @@
             <option value="hand">手指の細かい動き</option>
           </optgroup>
         </select>
+        <label class="small" style="margin-top:6px">骨格推定の精度<select id="quality"><option value="heavy">高精度（推奨・時間がかかります）</option><option value="full">標準（速い）</option></select></label>
         <p id="modeHint" class="hint"></p>
       </section>
 
@@ -70,6 +71,7 @@
         <p class="selInfo small"></p>
         <button class="primary wide analyze" disabled>② 骨格を推定</button>
         <div class="progress hidden"><div class="bar"></div><span class="ptext"></span></div>
+        <button class="ghost wide small-btn cancelRun hidden">■ 中止</button>
         <div class="editbox hidden">
           <h4>③ マーカーの確認・修正</h4>
           <p class="small">再生・コマ送りで確認し、ずれているマーカー（頭部・関節の点）を動画上でドラッグして修正します。修正は反映範囲の前後フレームにもなめらかに反映されます。</p>
@@ -98,6 +100,7 @@
         <p class="selInfo small"></p>
         <button class="primary wide analyze" disabled>② 比較動画の骨格を推定</button>
         <div class="progress hidden"><div class="bar"></div><span class="ptext"></span></div>
+        <button class="ghost wide small-btn cancelRun hidden">■ 中止</button>
         <div class="editbox hidden">
           <h4>③ マーカーの確認・修正</h4>
           <p class="small">再生・コマ送りで確認し、ずれているマーカー（頭部・関節の点）を動画上でドラッグして修正します。修正は反映範囲の前後フレームにもなめらかに反映されます。</p>
@@ -141,6 +144,7 @@
               <span class="seg">
                 <button data-view="front" class="mini">正面</button><button data-view="side" class="mini">側面</button><button data-view="top" class="mini">上面</button><button data-view="iso" class="mini">斜め</button>
               </span>
+              <label class="mini-check" title="床を動かして実際に進んでいるように表示し、骨盤の軌跡を描きます"><input type="checkbox" id="walk3d" checked> 移動</label>
             </div>
             <div class="stage3d"><canvas id="c3d"></canvas><div id="live" class="live"></div></div>
           </div>

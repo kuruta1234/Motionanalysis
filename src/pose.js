@@ -41,13 +41,21 @@ async function create(factory, model, opts) {
   throw lastErr;
 }
 
-export async function initPose() {
-  if (landmarker) return delegateUsed;
-  const r = await create(PoseLandmarker, 'pose_landmarker_full.task', {
-    numPoses: MAX_POSES, minPoseDetectionConfidence: 0.3, minPosePresenceConfidence: 0.3, minTrackingConfidence: 0.4,
+let initP = null, modelUsed = null;
+/** quality: 'heavy'（高精度・推奨）| 'full'（標準・速い） */
+export function initPose(quality = 'heavy') {
+  const model = quality === 'full' ? 'pose_landmarker_full.task' : 'pose_landmarker_heavy.task';
+  if (initP && modelUsed === model) return initP;
+  modelUsed = model;
+  initP = (initP || Promise.resolve()).catch(() => {}).then(async () => {
+    if (landmarker) { landmarker.close(); landmarker = null; }
+    const r = await create(PoseLandmarker, model, {
+      numPoses: MAX_POSES, minPoseDetectionConfidence: 0.3, minPosePresenceConfidence: 0.3, minTrackingConfidence: 0.4,
+    });
+    landmarker = r.inst; delegateUsed = r.delegate;
+    return delegateUsed;
   });
-  landmarker = r.inst; delegateUsed = r.delegate;
-  return delegateUsed;
+  return initP;
 }
 
 export async function initHands() {
@@ -78,7 +86,7 @@ export function detectAll(source, tsMs) {
 const CROP = 512;
 let cropCanvas = null;
 /** box（正規化座標）の周辺を切り出して骨格を推定し、元の画像座標に戻す */
-export function detectInRegion(source, tsMs, box, W, H, margin = 1.35) {
+export function detectInRegion(source, tsMs, box, W, H, margin = 1.35, mask = null) {
   if (!cropCanvas) { cropCanvas = document.createElement('canvas'); cropCanvas.width = cropCanvas.height = CROP; }
   const cx = ((box.x0 + box.x1) / 2) * W, cy = ((box.y0 + box.y1) / 2) * H;
   const side = Math.max((box.x1 - box.x0) * W, (box.y1 - box.y0) * H, 48) * margin;
@@ -90,6 +98,13 @@ export function detectInRegion(source, tsMs, box, W, H, margin = 1.35) {
   if (ix1 - ix0 < 2 || iy1 - iy0 < 2) return [];
   const k = CROP / side;
   ctx.drawImage(source, ix0, iy0, ix1 - ix0, iy1 - iy0, (ix0 - sx) * k, (iy0 - sy) * k, (ix1 - ix0) * k, (iy1 - iy0) * k);
+  // 指定範囲の外（隣にいる介助者など）を塗りつぶして、対象の人物だけが見えるようにする
+  if (mask) {
+    const mx0 = (mask.x0 * W - sx) * k, my0 = (mask.y0 * H - sy) * k, mx1 = (mask.x1 * W - sx) * k, my1 = (mask.y1 * H - sy) * k;
+    ctx.fillStyle = '#7f7f7f';
+    ctx.fillRect(0, 0, CROP, Math.max(0, my0)); ctx.fillRect(0, my1, CROP, CROP - my1);
+    ctx.fillRect(0, my0, Math.max(0, mx0), my1 - my0); ctx.fillRect(mx1, my0, CROP - mx1, my1 - my0);
+  }
   const r = landmarker.detectForVideo(cropCanvas, stamp('pose', tsMs));
   return (r?.landmarks || []).map((lm, j) => {
     const w = r.worldLandmarks?.[j];

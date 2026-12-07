@@ -1,6 +1,8 @@
 // アプリ本体（UI・再生・解析フロー・結果表示・レポート）
 import { initPose, initHands, detectAll, detectInRegion, detectHands, drawSkeleton, drawHand, beginSequence, MARKER_POINTS, MARKER_NAMES, LEFT, RIGHT, COLOR_L, COLOR_R } from './pose.js';
 import { applyEdits, setKey, deltaAt, editStats, toggleSwap } from './editor.js';
+import { postprocess } from './postproc.js';
+const quality = () => document.querySelector('#quality')?.value || 'heavy';
 import { PersonTracker, assignHands } from './tracker.js';
 import { CHANGELOG } from './changelog.js';
 import { VIEW_STYLES } from './viewer3d.js';
@@ -318,6 +320,7 @@ $('#btnStepF').onclick = () => stepFrame(1);
 $('#btnStepB').onclick = () => stepFrame(-1);
 for (const id of ['showSkel', 'showAngles', 'trail']) $('#' + id).addEventListener('change', () => { A.render(); B.render(); });
 $$('[data-view]').forEach((b) => (b.onclick = () => viewer.setView(b.dataset.view)));
+$('#walk3d').onchange = () => update3D();
 $$('[data-style]').forEach((b) => (b.onclick = () => {
   viewer.setStyle(b.dataset.style);
   $$('[data-style]').forEach((x) => x.classList.toggle('on', x === b));
@@ -325,6 +328,8 @@ $$('[data-style]').forEach((b) => (b.onclick = () => {
 }));
 { const st = (() => { try { return localStorage.getItem('viewStyle'); } catch { return null; } })(); if (st && VIEW_STYLES[st]) $(`[data-style="${st}"]`)?.click(); }
 $('#verBadge').onclick = showAbout;
+{ const q = (() => { try { return localStorage.getItem('quality'); } catch { return null; } })(); if (q) $('#quality').value = q; }
+$('#quality').onchange = () => { try { localStorage.setItem('quality', $('#quality').value); } catch {} initPose(quality()).catch(() => {}); };
 showVersion();
 $$('#toolSeg button').forEach((b) => (b.onclick = () => {
   tool = tool === b.dataset.tool ? null : b.dataset.tool;
@@ -351,10 +356,16 @@ function update3D() {
   const sk = [];
   const iA = A.frameIndexAt(A.time);
   if (iA >= 0 && !A.frames[iA].world && A.frames[iA].hands?.length) sk.push({ world: null, hands: A.frames[iA].hands });
-  if (iA >= 0 && A.frames[iA].world) sk.push({ world: A.frames[iA].world, hands: A.frames[iA].hands, label: compareActive() && B.frames ? 'A ' + (A.name || '') : '', color: compareActive() && B.frames ? COLOR_A : null });
+  const motion = (c, i) => {
+    const f = c.frames[i]; if (!f.root || !$('#walk3d')?.checked) return {};
+    const trail = [];
+    for (let j = Math.max(0, i - Math.round(c.fps * 4)); j <= i; j++) if (c.frames[j]?.root) trail.push(c.frames[j].root);
+    return { root: f.root, lift: f.lift, floorY: f.floorY, trail };
+  };
+  if (iA >= 0 && A.frames[iA].world) sk.push({ ...motion(A, iA), world: A.frames[iA].world, hands: A.frames[iA].hands, label: compareActive() && B.frames ? 'A ' + (A.name || '') : '', color: compareActive() && B.frames ? COLOR_A : null });
   if (compareActive() && B.frames) {
     const iB = B.frameIndexAt(B.time);
-    if (iB >= 0 && B.frames[iB].world) sk.push({ world: B.frames[iB].world, hands: B.frames[iB].hands, color: COLOR_B, alpha: 0.85, label: 'B ' + $('#labelB').value });
+    if (iB >= 0 && B.frames[iB].world) sk.push({ lift: motion(B, iB).lift, world: B.frames[iB].world, hands: B.frames[iB].hands, color: COLOR_B, alpha: 0.85, label: 'B ' + $('#labelB').value });
   }
   // ライブ角度
   const live = $('#live');
@@ -381,6 +392,7 @@ for (const c of [A, B]) {
   $('.analyze', c.side).onclick = () => runAnalysis(c);
   $('.selPerson', c.side).onclick = () => selectPersonUI(c, c.time);
   $('.selRegion', c.side).onclick = () => selectPersonUI(c, c.time, { manual: true });
+  $('.cancelRun', c.side).onclick = () => { c.cancel = true; $('.cancelRun', c.side).textContent = '中止しています…'; setTimeout(() => ($('.cancelRun', c.side).textContent = '■ 中止'), 1500); };
   $('.proceed', c.side).onclick = () => proceed(c);
   $('.reEdit', c.side).onclick = () => enterEdit(c);
   $('.swapLR', c.side).onclick = () => {
@@ -531,7 +543,7 @@ function updateSelInfo(c) {
  *  範囲指定: ドラッグで囲んだ範囲を拡大して検出（小さく映った人・介助者と重なる人向け） */
 async function pickPerson(c, tStart, ptext, { manual = false, allowNone = false } = {}) {
   ptext.textContent = 'AI モデルを準備中…';
-  await initPose();
+  await initPose(quality());
   const v = c.video; const dur = v.duration || 0; const W = v.videoWidth, H = v.videoHeight;
   let t = clamp(tStart, 0, dur), poses = [];
   if (!manual) {
@@ -559,9 +571,15 @@ async function pickPerson(c, tStart, ptext, { manual = false, allowNone = false 
     if (!rect) return 'cancel';
     ptext.textContent = '指定した範囲で人物を検出中…';
     let found = [];
-    for (const m of [1.25, 1.6, 1.05]) { beginSequence(0); found = detectInRegion(v, 0, rect, W, H, m); if (found.length) break; }
-    const best = found.map((p) => ({ p, o: overlap(p.box, rect) })).sort((x, y) => y.o - x.o)[0];
-    if (best && best.o > 0.3) {
+    // 囲んだ範囲の外は塗りつぶして検出（隣の介助者を拾わないように）
+    const mask = mkBox(rect.x0 - 0.02, rect.y0 - 0.02, rect.x1 + 0.02, rect.y1 + 0.02);
+    const ok = (p) => overlap(p.box, mask) > 0.75 && p.box.h > rect.h * 0.3;
+    for (const m of [1.15, 1.5, 1.0]) {
+      beginSequence(0); found = detectInRegion(v, 0, rect, W, H, m, mask).filter(ok);
+      if (found.length) break;
+    }
+    const best = found.map((p) => ({ p, o: p.box.w * p.box.h })).sort((x, y) => y.o - x.o)[0];
+    if (best) {
       c.sel = { t, box: best.p.box, lm: best.p.lm, manual: true };
       toast('指定した範囲で人物を検出しました');
     } else {
@@ -609,13 +627,13 @@ async function runAnalysis(c) {
     if (r === 'none') c.sel = null;
   }
   exitEdit(c);
-  busy = true; pause();
+  busy = true; pause(); c.cancel = false;
   const prog = $('.progress', c.side), bar = $('.bar', prog), ptext = $('.ptext', prog);
-  prog.classList.remove('hidden');
+  prog.classList.remove('hidden'); $('.cancelRun', c.side).classList.remove('hidden');
   const btns = $$('.analyze, .selPerson, .selRegion'); btns.forEach((b) => (b.disabled = true));
   try {
     ptext.textContent = 'AI モデルを準備中…'; bar.style.width = '2%';
-    const delegate = await initPose();
+    const delegate = await initPose(quality());
     if (needHands) { ptext.textContent = '手指の AI モデルを準備中…'; await initHands(); }
     const W = v.videoWidth, H = v.videoHeight;
     const span = t1 - t0;
@@ -629,17 +647,19 @@ async function runAnalysis(c) {
     let done = 0;
     const runPass = async (order) => {
       const tracker = new PersonTracker(W / H);
-      if (c.sel) { tracker.init(c.sel.box); if (!c.sel.lm) tracker.lost = 4; }
+      if (c.sel) { tracker.init(c.sel.box, c.sel.lm); if (!c.sel.lm) tracker.lost = 4; }
       beginSequence(0);
       let clock = 0;
       for (const k of order) {
+        if (c.cancel) throw new Error('CANCEL');
         const t = times[k];
         await seekTo(v, t); clock += 1000 / fps;
         let r = null;
         if (c.sel) {
+          // 前フレームの位置の周辺だけを切り出し（周囲は塗りつぶし）、拡大して推定
           const sb = tracker.searchBox();
-          r = tracker.pick(detectInRegion(v, clock, sb, W, H));
-          if (!r) { tracker.lost--; r = tracker.pick(detectAll(v, clock)); }
+          r = tracker.pick(detectInRegion(v, clock, sb, W, H, 1.1, sb));
+          if (!r && tracker.lost > 2) { tracker.lost--; r = tracker.pick(detectAll(v, clock)); }
         }
         const hands = needHands ? assignHands(detectHands(v, clock), r?.lm, W, H) : null;
         frames[k] = { t, lm: r?.lm || null, world: r?.world || null, ...(needHands ? { hands } : {}) };
@@ -656,7 +676,10 @@ async function runAnalysis(c) {
     await runPass(Array.from({ length: n - kSel }, (_, i) => kSel + i));
     if (kSel > 0) await runPass(Array.from({ length: kSel }, (_, i) => kSel - 1 - i));
     if (c.sel && !frames.some((f) => f.lm)) throw new Error('選択した人物を追跡できませんでした。人物を選び直してください');
-    Object.assign(c, { rawFrames: frames, edits: {}, swaps: [], undo: [], fps, W, H, start: t0, end: t1, delegate, result: null, angles: null, plan: null, snapshots: {} });
+    ptext.textContent = '推定結果を補正中（外れ値の除去・補間・平滑化）…';
+    await new Promise((r) => setTimeout(r, 10));
+    const proc = postprocess(frames, { fps, W, H });
+    Object.assign(c, { rawFrames: proc, edits: {}, swaps: [], undo: [], fps, W, H, start: t0, end: t1, delegate, result: null, angles: null, plan: null, snapshots: {} });
     applyEdits(c);
     bar.style.width = '100%';
     ptext.textContent = `骨格の推定が完了（${n} フレーム）。マーカーを確認・修正して「④ 分析へ進む」を押してください`;
@@ -665,11 +688,10 @@ async function runAnalysis(c) {
     enterEdit(c);
     toast('骨格の推定が完了しました。マーカーを確認し、必要ならドラッグで修正してください', 4500);
   } catch (e) {
-    console.error(e);
-    ptext.textContent = 'エラー: ' + e.message;
-    toast('解析に失敗しました: ' + e.message, 6000);
+    if (e.message === 'CANCEL') { ptext.textContent = '骨格の推定を中止しました'; bar.style.width = '0%'; toast('骨格の推定を中止しました'); c.render(); }
+    else { console.error(e); ptext.textContent = 'エラー: ' + e.message; toast('解析に失敗しました: ' + e.message, 6000); }
   } finally {
-    busy = false; A.syncControls(); B.syncControls();
+    busy = false; c.cancel = false; $('.cancelRun', c.side).classList.add('hidden'); A.syncControls(); B.syncControls();
   }
 }
 
@@ -1122,7 +1144,7 @@ $('#btnNew').onclick = () => {
 window.addEventListener('resize', () => { A.layout(); B.layout(); });
 enablePlayback(); renderAll();
 // 起動時に AI モデルを先読み
-initPose().catch((e) => console.warn('preload failed', e));
+initPose(quality()).catch((e) => console.warn('preload failed', e));
 
 // テスト用フック
 window.__app = { A, B, runAnalysis, computeResults, buildReport, selectPersonUI, proceed, enterEdit, setTime };
