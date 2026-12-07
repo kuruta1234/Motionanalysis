@@ -156,15 +156,31 @@ export function postprocess(frames, { fps, W, H, smooth = true }) {
     }
     return m > 0.2 ? px / m : NaN; // 画素 / m
   });
-  const scS = smoothSeries(sc, Math.min(1, fps * 0.2), fps);
-  const hx = smoothSeries(F.map((f) => (f.lm ? ((f.lm[23].x + f.lm[24].x) / 2) * W : NaN)), Math.min(2, fps * 0.2), fps);
-  let x0 = null, z0 = null;
-  F.forEach((f, i) => {
-    if (!Number.isFinite(scS[i]) || !Number.isFinite(hx[i])) return;
-    const z = Fpx / scS[i], x = (hx[i] - W / 2) / scS[i];
-    if (x0 == null) { x0 = x; z0 = z; }
-    f.root = { x: x - x0, z: z - z0 };
+  // 体の大きさの推定は1フレームごとにばらつくので、約 1 秒の移動中央値で外れ値を除いてから平滑化
+  const half = Math.max(2, Math.round(fps * 0.5));
+  const scM = sc.map((v, i) => {
+    const w = sc.slice(Math.max(0, i - half), i + half + 1).filter(Number.isFinite).sort((a, b) => a - b);
+    if (!Number.isFinite(v) || w.length < half) return NaN;
+    const m = w[w.length >> 1];
+    return Math.abs(v - m) > 0.25 * m ? m : v;
   });
+  const scS = smoothSeries(scM, Math.min(1, fps * 0.2), fps);
+  const hx = smoothSeries(F.map((f) => (f.lm ? ((f.lm[23].x + f.lm[24].x) / 2) * W : NaN)), Math.min(2, fps * 0.2), fps);
+  const pos = F.map((_, i) => (Number.isFinite(scS[i]) && Number.isFinite(hx[i]) && scS[i] > 0 ? { x: (hx[i] - W / 2) / scS[i], z: Fpx / scS[i] } : null));
+  const ok = pos.filter(Boolean);
+  if (ok.length >= 3) {
+    const med = (a) => a.slice().sort((p, q) => p - q)[a.length >> 1];
+    const first = ok.slice(0, Math.max(3, Math.round(fps * 0.3)));
+    const x0 = med(first.map((p) => p.x)), z0 = med(first.map((p) => p.z));
+    let last = null;
+    F.forEach((f, i) => {
+      const p = pos[i]; if (!p) return;
+      let r = { x: p.x - x0, z: p.z - z0 };
+      // 1 フレームで 0.15 m 以上は動かない（推定の乱れで骨格が飛ばないように）
+      if (last) { const dx = r.x - last.x, dz = r.z - last.z, d = Math.hypot(dx, dz), lim = 0.15; if (d > lim) r = { x: last.x + (dx / d) * lim, z: last.z + (dz / d) * lim }; }
+      f.root = r; last = r;
+    });
+  }
   // 床の高さ（骨盤基準で最も低い足部）。3D 表示で床を固定し、骨盤の上下動を見せるために使う
   const fl = smoothSeries(F.map((f) => (f.world ? Math.max(...[27, 28, 29, 30, 31, 32].map((k) => f.world[k].y)) : NaN)), Math.min(3, fps * 0.2), fps);
   const okF = fl.filter(Number.isFinite).sort((a, b) => a - b);
