@@ -32,7 +32,10 @@ export class PersonTracker {
       const k = this.key(p.box);
       const d = Math.hypot(k.cx - this.state.cx, k.cy - this.state.cy) / this.state.size;
       const kc = this.kpCost(p.lm);
-      const cost = kc != null && this.lost < 3 ? kc : d + 0.5 * Math.abs(Math.log(k.size / this.state.size));
+      // 大きさが急に変わる候補（体の一部だけの誤検出など）は採用しない
+      const ds = Math.abs(Math.log(k.size / this.state.size));
+      if (ds > Math.log(1.45) + Math.min(0.4, this.lost * 0.03)) continue;
+      const cost = kc != null && this.lost < 3 ? kc + 0.4 * ds : d + 0.5 * ds;
       if (cost < bc) { bc = cost; best = { p, k }; }
     }
     const limit = 0.3 + Math.min(1.2, this.lost * 0.06);
