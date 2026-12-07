@@ -2,7 +2,7 @@
 export class PersonTracker {
   constructor(aspect) { this.aspect = aspect; this.state = null; this.lost = 0; }
   key(box) { return { cx: box.cx * this.aspect, cy: box.cy, size: Math.max(box.w * this.aspect, box.h, 0.02) }; }
-  init(box, lm = null) { this.state = this.key(box); this.lost = 0; this.box = { ...box }; this.lm = lm; }
+  init(box, lm = null) { this.state = this.key(box); this.ref = this.state.size; this.lost = 0; this.box = { ...box }; this.lm = lm; }
   /** 前フレームの骨格との関節位置の差（体の大きさで正規化） */
   kpCost(lm) {
     if (!this.lm) return null;
@@ -35,6 +35,8 @@ export class PersonTracker {
       // 大きさが急に変わる候補（体の一部だけの誤検出など）は採用しない
       const ds = Math.abs(Math.log(k.size / this.state.size));
       if (ds > Math.log(1.45) + Math.min(0.4, this.lost * 0.03)) continue;
+      // 少しずつ縮む・膨らむ誤検出も防ぐ（長期の大きさとの比較）
+      if (Math.abs(Math.log(k.size / this.ref)) > Math.log(1.6) + Math.min(0.4, this.lost * 0.02)) continue;
       const cost = kc != null && this.lost < 3 ? kc + 0.4 * ds : d + 0.5 * ds;
       if (cost < bc) { bc = cost; best = { p, k }; }
     }
@@ -43,6 +45,7 @@ export class PersonTracker {
       const a = 0.6;
       this.state = { cx: this.state.cx * (1 - a) + best.k.cx * a, cy: this.state.cy * (1 - a) + best.k.cy * a, size: this.state.size * (1 - a) + best.k.size * a };
       this.lost = 0;
+      this.ref = this.ref * 0.97 + best.k.size * 0.03;
       const b = best.p.box; this.box = { x0: b.x0, y0: b.y0, x1: b.x1, y1: b.y1 }; this.lm = best.p.lm;
       return best.p;
     }
